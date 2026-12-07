@@ -32,6 +32,11 @@ src=${PX_LINUX_SRC:-$build/linux-src/linux-6.18.67}
 out=${PX_KERNEL_OUT:-$build/out-kernel}
 cross=$build/out/host/bin/arm-buildroot-linux-uclibcgnueabi-
 frag=$here/kira100.config
+# The kernel's version string (/proc/version, uname -v) names who built it, where and when: a fixed name, and the
+# commit's time rather than the build's, so the image says nothing about the computer that built it.
+export KBUILD_BUILD_USER=neopdu KBUILD_BUILD_HOST=build
+KBUILD_BUILD_TIMESTAMP=$(git -C "$here" log -1 --format=%cD 2>/dev/null || date -R)
+export KBUILD_BUILD_TIMESTAMP
 mk() { make -C "$src" O="$out" ARCH=arm CROSS_COMPILE="$cross" "$@"; }
 
 # Our kernel patches (hw/kernel/patches/*.patch), applied once; already-applied ones are skipped.
