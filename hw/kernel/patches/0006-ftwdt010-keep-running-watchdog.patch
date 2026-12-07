@@ -1,0 +1,35 @@
+From: px research
+Subject: [PATCH] watchdog: ftwdt010: keep a watchdog the bootloader started running
+
+The driver stopped a watchdog it found enabled at probe. On the Dominion PX, px-boot arms the
+watchdog before starting a trial kernel, as the safety net that returns the unit to the stock
+system if the kernel hangs; stopping it at probe removed that net. Keep it running with its
+loaded time and set WDOG_HW_RUNNING. Without WATCHDOG_HANDLE_BOOT_ENABLED the core leaves it
+alone until userspace opens the device. Applies on top of 0002.
+
+---
+--- a/drivers/watchdog/ftwdt010_wdt.c	2026-12-06 21:59:06.416008153 +0000
++++ b/drivers/watchdog/ftwdt010_wdt.c	2026-12-06 21:59:06.427043526 +0000
+@@ -174,9 +174,19 @@
+ 
+ 	reg = readw(gwdt->base + FTWDT010_WDCR);
+ 	if (reg & WDCR_ENABLE) {
+-		/* Watchdog was enabled by the bootloader, disable it. */
+-		reg &= ~WDCR_ENABLE;
+-		writel(reg, gwdt->base + FTWDT010_WDCR);
++		/*
++		 * Enabled by the bootloader: keep it running, with the time it was given, and let
++		 * the core know. Stopping it would remove a boot-time safety net (on the Dominion PX,
++		 * px-boot arms it before starting a trial kernel); userspace takes it over when it
++		 * opens the device.
++		 */
++		u32 load = readl(gwdt->base + FTWDT010_WDLOAD);
++
++		if (load / gwdt->clk_rate >= gwdt->wdd.min_timeout &&
++		    load / gwdt->clk_rate <= gwdt->wdd.max_timeout)
++			gwdt->wdd.timeout = load / gwdt->clk_rate;
++		set_bit(WDOG_HW_RUNNING, &gwdt->wdd.status);
++		dev_info(dev, "running at boot (%u s): left running\n", gwdt->wdd.timeout);
+ 	}
+ 
+ 	irq = platform_get_irq(pdev, 0);

@@ -1,0 +1,380 @@
+From: px research
+Subject: [PATCH] i2c: add a polled driver for the Faraday FTIIC010 (Raritan KIRA100)
+
+Five of these controllers carry the Dominion PX board I2C devices (temperature sensor, display
+expanders, 1-Wire bridge, RTC). Mainline has no FTIIC010 driver. Master mode, polled, no SMBus quick;
+the vendor driver's timing (TGSR 0x80f) and its bus recovery through the KIRA force-SCL/SDA bits.
+
+---
+--- a/drivers/i2c/busses/Kconfig	2026-12-06 00:09:31.000000000 +0000
++++ b/drivers/i2c/busses/Kconfig	2026-12-06 21:26:52.279816715 +0000
+@@ -688,6 +688,14 @@
+ 	  Exynos5433, Exynos7, Exynos850 and ExynosAutoV9.
+ 	  Choose Y here only if you build for such Samsung SoC.
+ 
++config I2C_FTIIC010
++	tristate "Faraday FTIIC010 I2C controller"
++	depends on ARM || COMPILE_TEST
++	depends on HAS_IOMEM && OF
++	help
++	  Polled master-mode driver for the Faraday FTIIC010 I2C controller,
++	  as found in the Raritan KIRA100 SoC (Dominion PX PDUs).
++
+ config I2C_GPIO
+ 	tristate "GPIO-based bitbanging I2C"
+ 	depends on GPIOLIB || COMPILE_TEST
+--- a/drivers/i2c/busses/Makefile	2026-12-06 00:09:31.000000000 +0000
++++ b/drivers/i2c/busses/Makefile	2026-12-06 21:26:52.280296283 +0000
+@@ -65,6 +65,7 @@
+ obj-$(CONFIG_I2C_EG20T)		+= i2c-eg20t.o
+ obj-$(CONFIG_I2C_EMEV2)		+= i2c-emev2.o
+ obj-$(CONFIG_I2C_EXYNOS5)	+= i2c-exynos5.o
++obj-$(CONFIG_I2C_FTIIC010)	+= i2c-ftiic010.o
+ obj-$(CONFIG_I2C_GPIO)		+= i2c-gpio.o
+ obj-$(CONFIG_I2C_HIGHLANDER)	+= i2c-highlander.o
+ obj-$(CONFIG_I2C_HISI)		+= i2c-hisi.o
+--- /dev/null	2026-12-06 19:26:34.663621765 +0000
++++ b/drivers/i2c/busses/i2c-ftiic010.c	2026-12-06 21:42:04.145191919 +0000
+@@ -0,0 +1,342 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Faraday FTIIC010 I2C controller, master mode, polled.
++ *
++ * Found in the Raritan KIRA100 SoC (Dominion PX PDUs: five controllers, "FIA320" in the vendor
++ * kernel). Register layout and transfer sequence as in U-Boot's drivers/i2c/fti2c010.c: each byte is
++ * started by writing CR with TBEN (plus START for an address byte, STOP after the last byte, NAK on
++ * the last byte read), then SR reports DT (byte sent and ACKed), DR (byte received), NACK or AL.
++ *
++ * Polled on purpose: transfers are a few bytes to sensors and expanders, and polling keeps the
++ * state machine simple. On NACK, arbitration loss or timeout the controller is reset and
++ * reprogrammed, which also releases SCL and SDA.
++ */
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define FTIIC010_CR		0x00
++#define FTIIC010_SR		0x04
++#define FTIIC010_CDR		0x08
++#define FTIIC010_DR		0x0c
++#define FTIIC010_TGSR		0x14
++#define FTIIC010_BMR		0x18
++
++#define CR_I2CRST		BIT(0)
++#define CR_I2CEN		BIT(1)
++#define CR_SCLEN		BIT(2)
++#define CR_START		BIT(4)
++#define CR_STOP			BIT(5)
++#define CR_NAK			BIT(6)
++#define CR_TBEN			BIT(7)
++#define CR_FORCE_SCL_LOW	BIT(15)	/* KIRA100: drive SCL low (the vendor driver's bus recovery) */
++#define CR_FORCE_SDA_LOW	BIT(16)	/* KIRA100: drive SDA low */
++#define CR_BASE			(CR_SCLEN | CR_I2CEN)	/* no interrupt enables: polled */
++
++#define SR_DT			BIT(4)	/* byte transmitted, ACK received */
++#define SR_DR			BIT(5)	/* byte received */
++#define SR_NACK			BIT(6)	/* NACK received */
++#define SR_AL			BIT(10)	/* arbitration lost */
++
++#define CDR_MASK		GENMASK(17, 0)
++#define TGSR_TSR		GENMASK(9, 0)
++#define TGSR_GSR		GENMASK(12, 10)
++
++#define BMR_SDA			BIT(0)
++#define BMR_SCL			BIT(1)
++
++/* As the vendor driver sets them (TGSR 0x80f): glitch suppression 2 and SDA hold 15 PCLK cycles. */
++#define FTIIC010_GSR		2
++#define FTIIC010_TSR		15
++#define FTIIC010_TIMEOUT_US	20000	/* per byte: 90 us at 100 kHz, plus clock stretching */
++
++struct ftiic010 {
++	struct i2c_adapter adap;
++	struct i2c_bus_recovery_info rinfo;
++	struct device *dev;
++	void __iomem *base;
++	u32 cdr;
++	u32 force;	/* CR_FORCE_* bits held during bus recovery */
++};
++
++static void ftiic010_init_hw(struct ftiic010 *i)
++{
++	u32 cr;
++
++	writel(CR_I2CRST, i->base + FTIIC010_CR);
++	/* The reset bit clears itself; give up quietly if it doesn't. */
++	readl_poll_timeout_atomic(i->base + FTIIC010_CR, cr, !(cr & CR_I2CRST), 1, 1000);
++	writel(FIELD_PREP(TGSR_GSR, FTIIC010_GSR) | FIELD_PREP(TGSR_TSR, FTIIC010_TSR),
++	       i->base + FTIIC010_TGSR);
++	writel(i->cdr, i->base + FTIIC010_CDR);
++	writel(CR_BASE, i->base + FTIIC010_CR);
++}
++
++/* Start one byte transfer with @cr and wait for @done (SR_DT or SR_DR), NACK or arbitration loss. */
++static int ftiic010_byte(struct ftiic010 *i, u32 cr, u32 done, bool nack_ok)
++{
++	u32 sr;
++	int ret;
++
++	writel(CR_BASE | CR_TBEN | cr, i->base + FTIIC010_CR);
++	ret = readl_poll_timeout(i->base + FTIIC010_SR, sr, sr & (done | SR_NACK | SR_AL), 0,
++				 FTIIC010_TIMEOUT_US);
++	if (ret) {
++		dev_dbg(i->dev, "timeout: cr %#x sr %#x bmr %#x\n", cr, sr,
++			readl(i->base + FTIIC010_BMR));
++		return -ETIMEDOUT;
++	}
++	if (sr & SR_AL)
++		return -EAGAIN;
++	if ((sr & SR_NACK) && !nack_ok)
++		return -ENXIO;
++	return 0;
++}
++
++static int ftiic010_xfer_msg(struct ftiic010 *i, struct i2c_msg *msg, bool last)
++{
++	bool rd = msg->flags & I2C_M_RD;
++	bool ign = msg->flags & I2C_M_IGNORE_NAK;
++	int k, ret;
++
++	/* Address byte: START (a repeated start if the bus is still ours). */
++	writel(i2c_8bit_addr_from_msg(msg), i->base + FTIIC010_DR);
++	ret = ftiic010_byte(i, CR_START, SR_DT, ign);
++	if (ret)
++		return ret;
++
++	for (k = 0; k < msg->len; k++) {
++		bool final = k == msg->len - 1;
++		u32 cr = (final && last) ? CR_STOP : 0;
++
++		if (rd) {
++			if (final)
++				cr |= CR_NAK;	/* the master NACKs the last byte it reads */
++			ret = ftiic010_byte(i, cr, SR_DR, false);
++			if (ret)
++				return ret;
++			msg->buf[k] = readl(i->base + FTIIC010_DR) & 0xff;
++		} else {
++			writel(msg->buf[k], i->base + FTIIC010_DR);
++			ret = ftiic010_byte(i, cr, SR_DT, ign);
++			if (ret)
++				return ret == -ENXIO ? -EIO : ret;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Bus recovery (i2c_generic_scl_recovery): the line levels come from the bus monitor, and the
++ * controller can pull either line low by itself (CR bits 15 and 16), so no GPIOs are needed.
++ * Used only when a line is found low before a transfer, or after a timeout.
++ */
++static int ftiic010_get_scl(struct i2c_adapter *adap)
++{
++	struct ftiic010 *i = i2c_get_adapdata(adap);
++
++	return !!(readl(i->base + FTIIC010_BMR) & BMR_SCL);
++}
++
++static int ftiic010_get_sda(struct i2c_adapter *adap)
++{
++	struct ftiic010 *i = i2c_get_adapdata(adap);
++
++	return !!(readl(i->base + FTIIC010_BMR) & BMR_SDA);
++}
++
++static void ftiic010_set_line(struct ftiic010 *i, u32 bit, int val)
++{
++	if (val)
++		i->force &= ~bit;
++	else
++		i->force |= bit;
++	writel(i->force, i->base + FTIIC010_CR);
++}
++
++static void ftiic010_set_scl(struct i2c_adapter *adap, int val)
++{
++	ftiic010_set_line(i2c_get_adapdata(adap), CR_FORCE_SCL_LOW, val);
++}
++
++static void ftiic010_set_sda(struct i2c_adapter *adap, int val)
++{
++	ftiic010_set_line(i2c_get_adapdata(adap), CR_FORCE_SDA_LOW, val);
++}
++
++static void ftiic010_prepare_recovery(struct i2c_adapter *adap)
++{
++	struct ftiic010 *i = i2c_get_adapdata(adap);
++
++	i->force = 0;
++	writel(0, i->base + FTIIC010_CR);	/* controller off; lines released */
++}
++
++static void ftiic010_unprepare_recovery(struct i2c_adapter *adap)
++{
++	struct ftiic010 *i = i2c_get_adapdata(adap);
++
++	i->force = 0;
++	ftiic010_init_hw(i);
++}
++
++/*
++ * Wait for both lines to read high. A byte's DT/DR status comes before the controller has clocked
++ * out the ACK/NAK and the STOP, so the lines can still be low for some microseconds after a
++ * transfer (trial 8: two false "bus stuck" reports). The vendor driver waits on its busy bits the
++ * same way. Returns true if the bus is still not idle after 2 ms.
++ */
++static bool ftiic010_bus_stuck(struct ftiic010 *i)
++{
++	u32 bmr;
++
++	return readl_poll_timeout(i->base + FTIIC010_BMR, bmr,
++				  (bmr & (BMR_SCL | BMR_SDA)) == (BMR_SCL | BMR_SDA), 0, 2000) != 0;
++}
++
++static int ftiic010_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
++{
++	struct ftiic010 *i = i2c_get_adapdata(adap);
++	int n, ret = 0;
++
++	for (n = 0; n < num; n++) {
++		/* A zero-length message has no byte to carry the STOP: not supported (no SMBus quick). */
++		if (!msgs[n].len)
++			return -EOPNOTSUPP;
++	}
++	if (ftiic010_bus_stuck(i)) {
++		dev_warn(i->dev, "bus stuck (bmr %#x): recovering\n", readl(i->base + FTIIC010_BMR));
++		i2c_recover_bus(adap);
++		if (ftiic010_bus_stuck(i))
++			return -EBUSY;
++	}
++	for (n = 0; n < num; n++) {
++		ret = ftiic010_xfer_msg(i, &msgs[n], n == num - 1);
++		if (ret)
++			break;
++	}
++	if (ret) {
++		/* Abort: the reset releases SCL and SDA; reprogram the divider afterwards. */
++		ftiic010_init_hw(i);
++		if (ret == -ETIMEDOUT && ftiic010_bus_stuck(i))
++			i2c_recover_bus(adap);
++		return ret;
++	}
++	/* Let the STOP finish, so the next transfer finds an idle bus. */
++	ftiic010_bus_stuck(i);
++	return num;
++}
++
++static u32 ftiic010_func(struct i2c_adapter *adap)
++{
++	/* No SMBus quick command: probing then reads instead of sending zero-length writes. */
++	return I2C_FUNC_I2C | (I2C_FUNC_SMBUS_EMUL & ~I2C_FUNC_SMBUS_QUICK);
++}
++
++static const struct i2c_algorithm ftiic010_algo = {
++	.xfer = ftiic010_xfer,
++	.functionality = ftiic010_func,
++};
++
++static const struct i2c_adapter_quirks ftiic010_quirks = {
++	.flags = I2C_AQ_NO_ZERO_LEN,
++};
++
++static int ftiic010_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ftiic010 *i;
++	struct clk *clk;
++	unsigned long rate;
++	u32 bus_hz = I2C_MAX_STANDARD_MODE_FREQ, div, bmr;
++	int ret;
++
++	i = devm_kzalloc(dev, sizeof(*i), GFP_KERNEL);
++	if (!i)
++		return -ENOMEM;
++	i->dev = dev;
++	i->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i->base))
++		return PTR_ERR(i->base);
++
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "no clock\n");
++	rate = clk_get_rate(clk);
++	of_property_read_u32(dev->of_node, "clock-frequency", &bus_hz);
++	if (!rate || !bus_hz)
++		return dev_err_probe(dev, -EINVAL, "bad clock rates\n");
++
++	/*
++	 * SCL = PCLK / (2 * (CDR + 2) + GSR); round up so SCL never exceeds bus_hz. 50.688 MHz at
++	 * 100 kHz gives CDR 251 (99.8 kHz); the vendor driver uses 253 (99.0 kHz).
++	 */
++	div = DIV_ROUND_UP(DIV_ROUND_UP(rate, bus_hz) - FTIIC010_GSR, 2);
++	i->cdr = FIELD_PREP(CDR_MASK, div > 2 ? div - 2 : 0);
++
++	bmr = readl(i->base + FTIIC010_BMR);
++	ftiic010_init_hw(i);
++
++	i->adap.owner = THIS_MODULE;
++	i->adap.algo = &ftiic010_algo;
++	i->adap.quirks = &ftiic010_quirks;
++	i->rinfo.recover_bus = i2c_generic_scl_recovery;
++	i->rinfo.get_scl = ftiic010_get_scl;
++	i->rinfo.set_scl = ftiic010_set_scl;
++	i->rinfo.get_sda = ftiic010_get_sda;
++	i->rinfo.set_sda = ftiic010_set_sda;
++	i->rinfo.prepare_recovery = ftiic010_prepare_recovery;
++	i->rinfo.unprepare_recovery = ftiic010_unprepare_recovery;
++	i->adap.bus_recovery_info = &i->rinfo;
++	i->adap.dev.parent = dev;
++	i->adap.dev.of_node = dev->of_node;
++	i->adap.timeout = HZ;
++	i->adap.nr = -1;
++	ret = of_alias_get_id(dev->of_node, "i2c");
++	if (ret >= 0)
++		i->adap.nr = ret;
++	snprintf(i->adap.name, sizeof(i->adap.name), "ftiic010 %pa", &pdev->resource[0].start);
++	i2c_set_adapdata(&i->adap, i);
++	platform_set_drvdata(pdev, i);
++
++	ret = i2c_add_numbered_adapter(&i->adap);
++	if (ret)
++		return ret;
++	dev_info(dev, "SCL %lu Hz (CDR %u), lines at probe: SCL %d SDA %d\n",
++		 rate / (2 * (i->cdr + 2) + FTIIC010_GSR), i->cdr,
++		 !!(bmr & BMR_SCL), !!(bmr & BMR_SDA));
++	return 0;
++}
++
++static void ftiic010_remove(struct platform_device *pdev)
++{
++	struct ftiic010 *i = platform_get_drvdata(pdev);
++
++	i2c_del_adapter(&i->adap);
++	writel(0, i->base + FTIIC010_CR);
++}
++
++static const struct of_device_id ftiic010_of_match[] = {
++	{ .compatible = "faraday,ftiic010" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ftiic010_of_match);
++
++static struct platform_driver ftiic010_driver = {
++	.probe = ftiic010_probe,
++	.remove = ftiic010_remove,
++	.driver = {
++		.name = "ftiic010",
++		.of_match_table = ftiic010_of_match,
++	},
++};
++module_platform_driver(ftiic010_driver);
++
++MODULE_DESCRIPTION("Faraday FTIIC010 I2C controller (polled, master mode)");
++MODULE_LICENSE("GPL");

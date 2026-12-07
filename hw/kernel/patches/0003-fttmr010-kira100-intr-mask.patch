@@ -1,0 +1,73 @@
+From: px research
+Subject: [PATCH] clocksource/fttmr010: KIRA100 interrupt mask is a true mask
+
+On the Raritan KIRA100 a set bit in TIMER_INTR_MASK masks the interrupt (the
+vendor kernel writes 0 and gets its tick). The driver assumes the opposite, so
+on this part one-shot mode masked MATCH1 and periodic mode masked OVERFLOW,
+leaving only the counter wrap (about 85 s at 50.688 MHz) to interrupt. For the
+kira100 compatible, write the mask accordingly. Applies on top of 0001.
+
+---
+--- a/drivers/clocksource/timer-fttmr010.c	2026-12-06 20:32:35.260082230 +0000
++++ b/drivers/clocksource/timer-fttmr010.c	2026-12-06 20:32:57.341434201 +0000
+@@ -100,6 +100,12 @@
+ 	void __iomem *base;
+ 	unsigned int tick_rate;
+ 	bool is_aspeed;
++	/*
++	 * Raritan KIRA100: TIMER_INTR_MASK is a true mask (a set bit masks the
++	 * interrupt; the vendor kernel writes 0 to it and gets its tick), the
++	 * opposite of what this driver assumes for the other Faraday parts.
++	 */
++	bool intr_mask_inverted;
+ 	u32 t1_enable_val;
+ 	struct clock_event_device clkevt;
+ 	int (*timer_shutdown)(struct clock_event_device *evt);
+@@ -207,10 +213,15 @@
+ 		writel(0, fttmr010->base + TIMER1_LOAD);
+ 
+ 		/* Enable interrupt */
+-		cr = readl(fttmr010->base + TIMER_INTR_MASK);
+-		cr &= ~(TIMER_1_INT_OVERFLOW | TIMER_1_INT_MATCH2);
+-		cr |= TIMER_1_INT_MATCH1;
+-		writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		if (fttmr010->intr_mask_inverted) {
++			writel(TIMER_INT_ALL_MASK & ~TIMER_1_INT_MATCH1,
++			       fttmr010->base + TIMER_INTR_MASK);
++		} else {
++			cr = readl(fttmr010->base + TIMER_INTR_MASK);
++			cr &= ~(TIMER_1_INT_OVERFLOW | TIMER_1_INT_MATCH2);
++			cr |= TIMER_1_INT_MATCH1;
++			writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		}
+ 	}
+ 
+ 	return 0;
+@@ -234,10 +245,15 @@
+ 		writel(cr, fttmr010->base + TIMER1_LOAD);
+ 
+ 		/* Enable interrupt on overflow */
+-		cr = readl(fttmr010->base + TIMER_INTR_MASK);
+-		cr &= ~(TIMER_1_INT_MATCH1 | TIMER_1_INT_MATCH2);
+-		cr |= TIMER_1_INT_OVERFLOW;
+-		writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		if (fttmr010->intr_mask_inverted) {
++			writel(TIMER_INT_ALL_MASK & ~TIMER_1_INT_OVERFLOW,
++			       fttmr010->base + TIMER_INTR_MASK);
++		} else {
++			cr = readl(fttmr010->base + TIMER_INTR_MASK);
++			cr &= ~(TIMER_1_INT_MATCH1 | TIMER_1_INT_MATCH2);
++			cr |= TIMER_1_INT_OVERFLOW;
++			writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		}
+ 	}
+ 
+ 	/* Start the timer */
+@@ -337,6 +353,7 @@
+ 	/*
+ 	 * The Aspeed timers move bits around in the control register.
+ 	 */
++	fttmr010->intr_mask_inverted = ack_intr;
+ 	if (is_aspeed) {
+ 		fttmr010->t1_enable_val = TIMER_1_CR_ASPEED_ENABLE |
+ 			TIMER_1_CR_ASPEED_INT;

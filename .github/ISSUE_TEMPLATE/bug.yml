@@ -1,0 +1,34 @@
+name: Something's wrong
+description: NeoPDU did something it shouldn't, or didn't do something it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: And what you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to see it
+      description: The steps, as short as you can make them
+  - type: input
+    id: version
+    attributes:
+      label: NeoPDU version
+      description: From About NeoPDU (the System page), e.g. 0.1.0 (a1b2c3d4e5)
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: PDU model
+      description: e.g. DPCR8A-16
+  - type: textarea
+    id: events
+    attributes:
+      label: Events
+      description: Anything relevant from the Events page. Remove names and addresses you'd rather not share.
+      render: text

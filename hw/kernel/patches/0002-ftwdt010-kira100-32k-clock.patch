@@ -1,0 +1,65 @@
+From: px research
+Subject: [PATCH] watchdog: ftwdt010: 32.768 kHz external clock on Raritan KIRA100
+
+WDCR bit 4 selects the external clock, which the driver assumes is 5 MHz
+(Gemini). On the KIRA100 (Raritan Dominion PX) it is 32.768 kHz: the vendor
+driver loads timeout << 15. Take the rate from the match data, with a
+"raritan,kira100-watchdog" compatible. Restart (load 0) was unaffected;
+timeouts were 152x too long.
+
+---
+--- a/drivers/watchdog/ftwdt010_wdt.c	2026-12-06 00:09:31.000000000 +0000
++++ b/drivers/watchdog/ftwdt010_wdt.c	2026-12-06 19:00:39.032044425 +0000
+@@ -16,6 +16,7 @@
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
++#include <linux/property.h>
+ #include <linux/slab.h>
+ #include <linux/watchdog.h>
+ 
+@@ -39,6 +40,7 @@
+ 	struct device		*dev;
+ 	void __iomem		*base;
+ 	bool			has_irq;
++	unsigned int		clk_rate;	/* external clock (WDCR bit 4), Hz */
+ };
+ 
+ static inline
+@@ -53,7 +55,7 @@
+ {
+ 	u32 enable;
+ 
+-	writel(timeout * WDT_CLOCK, gwdt->base + FTWDT010_WDLOAD);
++	writel(timeout * gwdt->clk_rate, gwdt->base + FTWDT010_WDLOAD);
+ 	writel(WDRESTART_MAGIC, gwdt->base + FTWDT010_WDRESTART);
+ 	/* set clock before enabling */
+ 	enable = WDCR_CLOCK_5MHZ | WDCR_SYS_RST;
+@@ -149,11 +151,18 @@
+ 	if (IS_ERR(gwdt->base))
+ 		return PTR_ERR(gwdt->base);
+ 
++	/*
++	 * The external clock selected by WDCR bit 4 is 5 MHz on Gemini; on the
++	 * Raritan KIRA100 (Dominion PX) it is 32.768 kHz (the vendor driver loads
++	 * timeout << 15).
++	 */
++	gwdt->clk_rate = (uintptr_t)device_get_match_data(dev) ?: WDT_CLOCK;
++
+ 	gwdt->dev = dev;
+ 	gwdt->wdd.info = &ftwdt010_wdt_info;
+ 	gwdt->wdd.ops = &ftwdt010_wdt_ops;
+ 	gwdt->wdd.min_timeout = 1;
+-	gwdt->wdd.max_timeout = 0xFFFFFFFF / WDT_CLOCK;
++	gwdt->wdd.max_timeout = 0xFFFFFFFF / gwdt->clk_rate;
+ 	gwdt->wdd.parent = dev;
+ 
+ 	/*
+@@ -224,6 +233,7 @@
+ static const struct of_device_id ftwdt010_wdt_match[] = {
+ 	{ .compatible = "faraday,ftwdt010" },
+ 	{ .compatible = "cortina,gemini-watchdog" },
++	{ .compatible = "raritan,kira100-watchdog", .data = (void *)32768 },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, ftwdt010_wdt_match);

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Write a complete image of the root partition (mtd "root": install, update, or back to stock), verified.
+#   px-flash-root IMAGE MD5
+# Stops pxd and unmounts /flash first. Doesn't reboot: check, then /sbin/px-reboot (or px-reset).
+set -e
+die() { echo "px-flash-root: $*" >&2; echo "px-flash-root: $*" > /dev/kmsg; exit 1; }
+img=$1; want=$2
+[ -f "$img" ] && [ -n "$want" ] || die "usage: px-flash-root IMAGE MD5"
+line=$(grep '"root"$' /proc/mtd) || die "no mtd partition named root"
+mtd=/dev/${line%%:*}
+size=$(( 0x$(echo "$line" | awk '{print $2}') ))
+[ "$(wc -c < "$img")" -eq "$size" ] || die "$img is $(wc -c < "$img") bytes; the partition is $size"
+[ "$(md5sum < "$img" | cut -c1-32)" = "$want" ] || die "$img: md5 isn't $want"
+cd /
+touch /tmp/pxd-stop
+killall -TERM pxd 2>/dev/null || true
+i=0
+while pidof pxd >/dev/null && [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done
+pidof pxd >/dev/null && die "pxd didn't stop"
+sync
+if grep -q ' /flash ' /proc/mounts; then umount /flash || die "can't unmount /flash"; fi
+echo ro > /tmp/flash-mode
+echo "px-flash-root: writing $img ($want) to $mtd" > /dev/kmsg
+flashcp -v "$img" "$mtd"
+got=$(md5sum < "$mtd" | cut -c1-32)
+[ "$got" = "$want" ] || die "read back $got, expected $want: NOT verified"
+echo "px-flash-root: $mtd written and verified ($want)" > /dev/kmsg
+echo "verified $want"

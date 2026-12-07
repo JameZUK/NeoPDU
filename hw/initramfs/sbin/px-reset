@@ -1,0 +1,14 @@
+#!/bin/sh
+# Immediate reset through the FTWDT010, by its registers: CR = 0, LOAD = 1, RESTART = 0x5ab9, CR = 0x12
+# (32.768 kHz clock | system reset), CR = 0x13 (| enable). The counter expires within about 30 us. Works
+# whether or not the watchdog was running, and with or without the kernel's driver (trial kernels have none,
+# so `reboot` has no restart handler there).
+echo "px: resetting through the watchdog" > /dev/kmsg
+sync
+devmem 0x9850000c 8 0
+devmem 0x98500004 32 1
+devmem 0x98500008 32 0x5ab9
+devmem 0x9850000c 8 0x12
+devmem 0x9850000c 8 0x13
+sleep 5
+echo "px: the watchdog reset did not happen" > /dev/kmsg

@@ -1,0 +1,9 @@
+[package]
+name = "px-relay"
+version = "0.1.0"
+description = "Raritan Dominion PX relay-board (PSoC over RS-485) protocol: framing, CRC, commands, register map. No I/O."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

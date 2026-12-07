@@ -1,0 +1,36 @@
+name: My model isn't supported
+description: A first-generation Dominion PX that NeoPDU doesn't know yet
+title: "Model: "
+labels: [model]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        NeoPDU switches nothing on a model it doesn't know, so a new model needs its details first.
+        Please don't install NeoPDU on it before it's supported.
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: From the label on the PDU, e.g. DPCR8A-16
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Raritan firmware version
+      description: Raritan's web interface shows it
+    validations:
+      required: true
+  - type: textarea
+    id: outlets
+    attributes:
+      label: Outlets
+      description: How many, and whether each is metered (shows its own current)
+    validations:
+      required: true
+  - type: textarea
+    id: label
+    attributes:
+      label: The label
+      description: A photo of the model and serial label. Blank out the serial number if you like.

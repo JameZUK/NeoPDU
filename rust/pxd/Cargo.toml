@@ -1,0 +1,33 @@
+[package]
+name = "pxd"
+version = "0.1.0"
+authors = ["JameZUK"]
+description = "The replacement firmware's daemon for the Dominion PX: relays, meters, REST API, MQTT, UI."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+px-relay = { path = "../px-relay" }
+px-panel = { path = "../px-panel" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+sha2 = "0.10"
+base64ct = { version = "1.8", features = ["alloc"] }
+hmac = "0.12"
+sha1 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+x509-cert = { version = "0.2", features = ["builder", "pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
+getrandom = "0.3"
+webpki-roots = "1"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+
+# Static uClibc has no dlsym, so both getrandom versions get a custom backend there (src/rng.rs).
+[target.'cfg(target_env = "uclibc")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }

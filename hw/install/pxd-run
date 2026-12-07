@@ -1,0 +1,63 @@
+#!/bin/sh
+# pxd under supervision (inittab respawn runs this). /tmp/pxd-stop holds it, for maintenance.
+#   data: /flash/data when /flash is our read-write root, else RAM (/tmp/pxd-data, lost at reset).
+#   binary: /flash/pxd/pxd if present (a kept update) unless /flash/pxd/disabled exists; the system image's
+#           otherwise, /flash/system/pxd (written with the whole partition; /usr/bin/pxd in a kernel with pxd
+#           built in, as before 2026-12-07). An update that keeps crashing falls back to the system image's.
+#   web UI: /flash/pxd/www with /flash/pxd/pxd (they're updated together), else the system image's.
+#   No pxd at all (/flash/system missing, say): SSH comes on, as for one that keeps failing.
+#   A new version on trial (the Firmware page) runs from RAM, /tmp/pxd-update, before any of those: pxd
+#   writes it to /flash/pxd only when it's kept (then leaves `kept` there, and this clears the RAM copy).
+#   One that stops quickly three times is cleared, and the version before gets its own three tries;
+#   /tmp/pxd-update-crashed.json tells the next pxd (src/update.rs).
+#   Three quick exits in a row: /tmp/pxd-failing, which turns SSH on whatever its setting (sshd-run); pxd
+#   removes it after two steady minutes.
+kmsg() { while IFS= read -r l; do echo "$1: $l" > /dev/kmsg; done; }
+up() { cut -d. -f1 /proc/uptime; }
+fast=0
+while true; do
+    while [ -e /tmp/pxd-stop ]; do sleep 2; done
+    if [ "$(cat /tmp/flash-mode 2>/dev/null)" = rw ]; then data=/flash/data; else data=/tmp/pxd-data; fi
+    stock=""
+    # Stock's /config: kept as /flash/stock-config by px_install_image.py; /flash/config where stock's own
+    # updater installed NeoPDU (it keeps config/); /tmp for a trial from stock. pxd reads the model from it.
+    for d in /flash/stock-config /flash/config /tmp/stock-config; do [ -d "$d" ] && { stock=$d; break; }; done
+    bin=/flash/system/pxd
+    www=/flash/system/www
+    if [ ! -x $bin ] && [ -x /usr/bin/pxd ]; then bin=/usr/bin/pxd; www=/usr/share/pxd/www; fi
+    t=/tmp/pxd-update
+    if [ -e $t/new ]; then rm -f $t/new; fast=0; fi
+    if [ -e $t/kept ]; then rm -rf $t; fi
+    if [ -e $t ] && [ "$fast" -ge 3 ]; then
+        mv $t/build.json /tmp/pxd-update-crashed.json 2>/dev/null
+        rm -rf $t
+        fast=0
+        echo "px: the version on trial kept stopping: back to the version before" > /dev/kmsg
+    fi
+    if [ -x $t/pxd ] && [ -f $t/www/index.html ]; then
+        bin=$t/pxd
+        www=$t/www
+    elif [ -x /flash/pxd/pxd ] && [ ! -e /flash/pxd/disabled ] && [ "$fast" -lt 3 ]; then
+        bin=/flash/pxd/pxd
+        [ -f /flash/pxd/www/index.html ] && www=/flash/pxd/www
+    fi
+    if [ ! -x "$bin" ]; then
+        if [ -z "$nopxd" ]; then
+            echo "px: no pxd to start ($bin is missing): SSH on" > /dev/kmsg
+            nopxd=1
+        fi
+        touch /tmp/pxd-failing
+        sleep 10
+        continue
+    fi
+    nopxd=""
+    echo "px: starting $bin (data $data, ui $www${stock:+, stock config $stock})" > /dev/kmsg
+    t0=$(up)
+    $bin --bus /dev/ttyS1 --data "$data" --www "$www" ${stock:+--stock-config "$stock"} 2>&1 | kmsg pxd
+    if [ $(( $(up) - t0 )) -lt 60 ]; then fast=$((fast + 1)); sleep 10; else fast=0; sleep 2; fi
+    echo "px: pxd exited (quick exits in a row: $fast)" > /dev/kmsg
+    if [ "$fast" -ge 3 ] && [ ! -e /tmp/pxd-failing ]; then
+        touch /tmp/pxd-failing
+        echo "px: pxd keeps failing: SSH on whatever its setting" > /dev/kmsg
+    fi
+done

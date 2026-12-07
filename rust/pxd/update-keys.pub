@@ -1,0 +1,5 @@
+# Public keys whose signatures pxd trusts on an update file (.npu): base64 Ed25519, one a line. build.rs
+# builds them in, with any in PXD_UPDATE_KEYS. The private halves stay off the repo and off every PDU.
+#
+# NeoPDU's release key (2026-12-07): official updates are signed with its private half.
+OfIA9/4aZzF3aVCDaso6naAw4fjqIits5X1K8aALvz0=

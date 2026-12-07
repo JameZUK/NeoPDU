@@ -1,0 +1,46 @@
+{
+  "arch": "arm",
+  "abi": "eabi",
+  "os": "linux",
+  "env": "uclibc",
+  "llvm-target": "armv4-unknown-linux-gnueabi",
+  "llvm-floatabi": "soft",
+  "data-layout": "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
+  "target-pointer-width": 32,
+  "target-family": [
+    "unix"
+  ],
+  "features": "+soft-float,+strict-align",
+  "has-thumb-interworking": false,
+  "max-atomic-width": 32,
+  "has-thread-local": true,
+  "has-rpath": true,
+  "dynamic-linking": true,
+  "crt-static-respected": true,
+  "crt-objects-fallback": "false",
+  "position-independent-executables": false,
+  "static-position-independent-executables": false,
+  "relro-level": "full",
+  "default-uwtable": true,
+  "linker-flavor": "gnu-cc",
+  "linker": "arm-buildroot-linux-uclibcgnueabi-gcc",
+  "target-mcount": "\u0001__gnu_mcount_nc",
+  "metadata": {
+    "description": "Faraday FA526 (ARMv4, no Thumb) Linux with uClibc-ng: Raritan Dominion PX",
+    "tier": 3,
+    "host_tools": false,
+    "std": true,
+    "standard_library_support": {
+      "default": [
+        "core",
+        "alloc",
+        "std"
+      ],
+      "supported": [
+        "core",
+        "alloc",
+        "std"
+      ]
+    }
+  }
+}

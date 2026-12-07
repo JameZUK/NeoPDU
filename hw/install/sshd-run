@@ -1,0 +1,62 @@
+#!/bin/sh
+# The SSH server (Dropbear, key only), started and stopped to match Settings > SSH in the web UI. inittab
+# respawns this; it checks every 2 s (rust/pxd/src/ssh.rs has the whole scheme).
+#   /tmp/ssh-on        SSH should run: rcS sets it at boot from /flash/data/ssh.conf, pxd keeps it in step.
+#   /tmp/ssh-until     uptime (s) when SSH turned on "for a while" goes off: enforced here, pxd running or not.
+#   /tmp/pxd-failing   pxd keeps exiting (pxd-run): SSH runs whatever the setting, as the way in.
+# Off stops the server and ends open sessions.
+# The host key: the one built into the image if it has one (hw/kernel/build.sh, PX_SSH_HOSTKEY), else this unit's
+# own, made at the first start that needs it and kept on the flash (/flash/data/ssh_host_ed25519_key). Without a
+# writable flash it's made in RAM and changes at every start.
+say() { echo "px: $*" > /dev/kmsg; }
+kmsg() { while IFS= read -r l; do echo "$1: $l" > /dev/kmsg; done; }
+HK=/etc/dropbear/dropbear_ed25519_host_key
+hostkey() {
+    [ -s $HK ] && return 0
+    local mode saved=/flash/data/ssh_host_ed25519_key
+    mode=$(cat /tmp/flash-mode 2>/dev/null)
+    if [ "$mode" = rw ] && [ ! -s $saved ]; then
+        # Dropbear waits for the kernel's random pool (ready about 10 s after power-on).
+        say "ssh: making this unit's host key"
+        rm -f $saved.new
+        if dropbearkey -t ed25519 -f $saved.new 2>&1 | kmsg dropbearkey && [ -s $saved.new ]; then
+            chmod 600 $saved.new && mv $saved.new $saved && sync
+        fi
+    fi
+    if [ "$mode" = rw -o "$mode" = ro ] && [ -s $saved ]; then
+        cp $saved $HK.new && chmod 600 $HK.new && mv $HK.new $HK && return 0
+    fi
+    say "ssh: no host key on the flash: one in RAM for this start only"
+    rm -f $HK.new
+    dropbearkey -t ed25519 -f $HK.new 2>&1 | kmsg dropbearkey
+    [ -s $HK.new ] && mv $HK.new $HK
+}
+want() {
+    if [ -e /tmp/ssh-until ] && [ "$(cut -d. -f1 /proc/uptime)" -ge "$(cat /tmp/ssh-until)" ] 2>/dev/null; then
+        rm -f /tmp/ssh-on /tmp/ssh-until
+        say "ssh: the time it was on for is up"
+    fi
+    [ -e /tmp/ssh-on ] || [ -e /tmp/pxd-failing ]
+}
+sub=
+while true; do
+    if want; then
+        if [ -z "$sub" ] || ! kill -0 "$sub" 2>/dev/null; then
+            if ! hostkey; then
+                say "ssh: no host key: not started"
+                sleep 30
+                continue
+            fi
+            if [ -e /tmp/ssh-on ]; then say "ssh: on (dropbear, key only, tcp 22)"
+            else say "ssh: on because pxd keeps failing (whatever the setting)"; fi
+            ( dropbear -F -s -g -j -k -E -r $HK 2>&1 | kmsg dropbear ) &
+            sub=$!
+        fi
+    elif [ -n "$sub" ]; then
+        killall dropbear 2>/dev/null
+        wait "$sub" 2>/dev/null
+        sub=
+        say "ssh: off"
+    fi
+    sleep 2
+done

@@ -1,0 +1,29 @@
+{
+  "arch": "arm",
+  "abi": "eabi",
+  "os": "none",
+  "llvm-target": "armv4-none-eabi",
+  "llvm-floatabi": "soft",
+  "data-layout": "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
+  "target-pointer-width": 32,
+  "features": "+soft-float,+strict-align,+atomics-32",
+  "has-thumb-interworking": false,
+  "max-atomic-width": 32,
+  "atomic-cas": false,
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "executables": true,
+  "emit-debug-gdb-scripts": false,
+  "linker-flavor": "gnu-lld",
+  "linker": "rust-lld",
+  "metadata": {
+    "description": "Faraday FA526 (ARMv4, no Thumb), freestanding: static Linux binaries that make their own syscalls (no libc). Used on the stock OABI kernel.",
+    "tier": 3,
+    "host_tools": false,
+    "std": false,
+    "standard_library_support": {
+      "default": ["core"],
+      "supported": ["core"]
+    }
+  }
+}

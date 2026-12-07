@@ -1,0 +1,74 @@
+--- a/compiler-builtins/compiler-builtins/src/arm.rs
++++ b/compiler-builtins/compiler-builtins/src/arm.rs
+@@ -330,7 +330,7 @@
+                     "orr r0, r3, r0, lsl #8",
+                     "orr r1, r1, r2, lsl #8",
+                     "orr r0, r1, r0, lsl #16",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+             all(not(thumb1_only), target_endian = "big") => {
+@@ -342,7 +342,7 @@
+                     "orr r1, r2, r1, lsl #8",
+                     "orr r0, r0, r3, lsl #8",
+                     "orr r0, r0, r1, lsl #16",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+         }
+@@ -426,7 +426,7 @@
+                     "orr r0, r3, r0, lsl #8",
+                     "orr r1, r1, r0, lsl #16",
+                     "mov r0, r2",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+             all(not(thumb1_only), target_endian = "big") => {
+@@ -447,7 +447,7 @@
+                     "orr r1, r1, r3, lsl #8",
+                     "orr r1, r1, r0, lsl #16",
+                     "mov r0, r2",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+         }
+@@ -471,7 +471,7 @@
+                     "strb r2, [r1, #2]",
+                     "lsrs r2, r0, #8",
+                     "strb r2, [r1, #1]",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+             target_endian = "big" => {
+@@ -483,7 +483,7 @@
+                     "strb r2, [r1, #1]",
+                     "lsrs r2, r0, #24",
+                     "strb r2, [r1]",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+         }
+@@ -514,7 +514,7 @@
+                     "strb r3, [r2, #6]",
+                     "lsrs r3, r1, #24",
+                     "strb r3, [r2, #7]",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+             target_endian = "big" => {
+@@ -533,7 +533,7 @@
+                     "lsrs r3, r1, #8",
+                     "strb r3, [r2, #6]",
+                     "strb r1, [r2, #7]",
+-                    "bx lr",
++                    "mov pc, lr", // ARMv4 has no BX (px-armv4 patch)
+                 );
+             }
+         }

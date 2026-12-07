@@ -1,0 +1,20 @@
+#!/bin/sh
+# ntpd -S hook: $1 = unsync | step | stratum | periodic. Writes the system time to the RTC once ntpd has
+# stepped the clock, then at most hourly. /tmp/ntp-synced tells pxd (Settings > Network) the clock is in sync.
+case "$1" in
+unsync) rm -f /tmp/ntp-synced ;;
+step|stratum|periodic) touch /tmp/ntp-synced ;;
+esac
+case "$1" in
+step|periodic)
+    now=$(cut -d. -f1 /proc/uptime)
+    last=$(cat /tmp/rtc-written 2>/dev/null || echo -100000)
+    if [ "$1" = step ] || [ $((now - last)) -ge 3600 ]; then
+        if hwclock -w -u 2>/dev/null; then
+            echo "$now" > /tmp/rtc-written
+            echo "px-ntp: rtc set from ntp ($1)" > /dev/kmsg
+        fi
+    fi
+    ;;
+esac
+exit 0

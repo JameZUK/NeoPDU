@@ -1,0 +1,25 @@
+# `cargo deny check advisories`: known advisories in the dependency tree, each with why it's
+# accepted for now. A new advisory fails the check. Reviewed 2026-12-07.
+[advisories]
+ignore = [
+    # crypto-bigint 0.5: secret-dependent branches in some constant-time operations (fixed in 0.7,
+    # which the elliptic-curve 0.13 stack can't use). Used for the TLS key's ECDSA signing. Remote
+    # timing over the network on a 200 MHz CPU is hard to measure; the fix is the RustCrypto 0.14
+    # stack when rustls-rustcrypto moves to it.
+    { id = "RUSTSEC-2026-0387", reason = "no fix for the elliptic-curve 0.13 stack; see the comment" },
+    # curve25519-dalek: a bug in its AVX-512 backend. x86 only; the PDU is ARMv4.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend: not on ARM" },
+    # rsa 0.9: Marvin (timing in RSA private-key operations). pxd only verifies RSA signatures
+    # (passkeys, public keys) unless someone installs an RSA TLS certificate; the UI warns against
+    # that, and pxd's own certificates are ECDSA.
+    { id = "RUSTSEC-2023-0071", reason = "RSA private keys only if an RSA certificate is installed" },
+    # rustls-webpki 0.102 (via rustls-rustcrypto): certificate-path and CRL checks. pxd verifies no
+    # certificates (no client auth, no outgoing TLS); rustls itself uses 0.103 (fixed).
+    { id = "RUSTSEC-2026-0049", reason = "pxd verifies no certificate chains" },
+    { id = "RUSTSEC-2026-0098", reason = "pxd verifies no certificate chains" },
+    { id = "RUSTSEC-2026-0099", reason = "pxd verifies no certificate chains" },
+    { id = "RUSTSEC-2026-0104", reason = "pxd parses no CRLs" },
+    { id = "RUSTSEC-2026-0382", reason = "pxd verifies no certificate chains" },
+    # paste: unmaintained (a macro crate, build time only, via rustls-rustcrypto).
+    { id = "RUSTSEC-2024-0436", reason = "build-time macro crate" },
+]

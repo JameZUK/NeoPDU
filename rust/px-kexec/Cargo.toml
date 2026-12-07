@@ -1,0 +1,7 @@
+[package]
+name = "px-kexec"
+version = "0.1.0"
+description = "kexec for trial kernels on our Linux (EABI): load a zImage with its DTB appended, then boot it without a reset."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true

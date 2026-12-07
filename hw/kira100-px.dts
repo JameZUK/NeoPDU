@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Raritan Dominion PX (first generation) on the Peppercon/Raritan KIRA100 SoC (Faraday FA526,
+ * A320-style peripherals). Built on 2026-12-06 from a running DPCR8A-16, the stock 2.6.23 kernel
+ * and modules, and the BMC topology files in Raritan's firmware 1.5.13.
+ *
+ * Bindings are mainline Linux (checked against 7.4-rc5) except the I2C controller, which has no
+ * mainline driver yet ("faraday,ftiic010" is the name our driver will use).
+ *
+ * Plain numbers instead of dt-bindings macros so `dtc` checks this without a kernel tree:
+ *   interrupts: 2 = IRQ_TYPE_EDGE_FALLING, 4 = IRQ_TYPE_LEVEL_HIGH
+ *   gpios:      0 = GPIO_ACTIVE_HIGH,     1 = GPIO_ACTIVE_LOW
+ * TODO(verify) marks values not yet confirmed on the hardware.
+ */
+/dts-v1/;
+
+/ {
+	model = "Raritan Dominion PX (KIRA100)";
+	compatible = "raritan,dominion-px", "raritan,kira100";
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	chosen {
+		/* the front RJ-45 serial port; U-Boot also runs it at 115200 (serial_debug=1) */
+		stdout-path = "serial0:115200n8";
+		/* The installed system's tree (kira100-px-install.dts) sets its own; a trial's adds netconsole. */
+		bootargs = "console=ttyS0,115200 earlycon printk.time=1 wire.timeout=3";
+	};
+
+	/* px-boot's log window (hw/pxboot): its 4 KB marker page, then ramoops. After a development kernel
+	 * run from RAM ends (watchdog reset), px-boot keeps the stock kernel off this window, so its log
+	 * can still be read. */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		pxboot-marker@1600000 {
+			reg = <0x01600000 0x1000>;
+			no-map;
+		};
+
+		ramoops@1601000 {
+			compatible = "ramoops";
+			reg = <0x01601000 0xff000>;
+			console-size = <0x80000>;	/* the whole console log */
+			record-size = <0x10000>;	/* oops/panic dumps, 64 KB each */
+			pmsg-size = <0x10000>;		/* /dev/pmsg0: the trial's own report */
+			ecc-size = <0>;
+		};
+	};
+
+	aliases {
+		serial0 = &uart0;	/* external serial port */
+		serial1 = &uart1;	/* RS-485 bus to the relay-board PSoCs */
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+		i2c3 = &i2c3;
+		i2c4 = &i2c4;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "faraday,fa526";
+			reg = <0>;
+		};
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x02000000>;	/* 32 MB */
+	};
+
+	/* APB clock: "FTTMR010 timer 0 installed on IRQ 14, with clock 50688000" */
+	pclk: pclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50688000>;
+		clock-output-names = "pclk";
+	};
+
+	beeper {
+		compatible = "gpio-beeper";
+		gpios = <&gpio0 6 1>;			/* active-low: stock GpioAct(6, asserted 0, released 1) */
+	};
+
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <30>;			/* stock polls the buttons every 30 ms */
+		button-up {
+			label = "up";
+			linux,code = <103>;		/* KEY_UP */
+			gpios = <&gpio0 2 1>;		/* pressed = low (stock; idle reads high) */
+		};
+		button-down {
+			label = "down";
+			linux,code = <108>;		/* KEY_DOWN */
+			gpios = <&gpio0 1 1>;		/* pressed = low (stock; idle reads high) */
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		flash@80000000 {
+			compatible = "cfi-flash";
+			reg = <0x80000000 0x00800000>;	/* 8 MB, x16, Intel/Sharp command set */
+			bank-width = <2>;
+
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				/* U-Boot code runs to 0x21677 and its environment (Peppercon format:
+				 * serial_debug, model, MAC) sits at 0x3f7c4. Both are in the erase block
+				 * 0x20000-0x3ffff, so they can't be split into separate partitions. */
+				u-boot@0 {
+					label = "u-boot";
+					reg = <0x00000000 0x00040000>;
+					read-only;
+				};
+				rootpart: root@40000 {
+					label = "root";		/* JFFS2: the stock system, config/ */
+					reg = <0x00040000 0x007c0000>;
+					/* Trial phase: our kernels boot from RAM and must not write flash. */
+					read-only;
+				};
+			};
+		};
+
+		ethernet@90900000 {
+			compatible = "andestech,atmac100";
+			reg = <0x90900000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <19 4>;
+			/* mainline ftmac100 assumes PHY address 0; stock logs "mdio read timed out".
+			 * TODO(verify) the PHY address. */
+		};
+
+		intc: interrupt-controller@98800000 {
+			compatible = "faraday,ftintc010";
+			reg = <0x98800000 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			/* Trigger types: the vendor kernel's INTC init (0xc0010fb8) writes IRQ_MODE = 0
+			 * and IRQ_POLARITY = 0, i.e. every source level-triggered, active high; its
+			 * drivers acknowledge their own devices. Hence <N 4> throughout. */
+		};
+
+		timer@98400000 {
+			/* The tick must be acknowledged on KIRA100 (level held until TIMER_INTR_STATE is
+			 * cleared, like the vendor kernel does): hw/kernel/patches/0001-*.patch. Timer 1 is
+			 * the vendor's "timer 0" (IRQ 14, reload 506880 = 50.688 MHz / 100 Hz). */
+			compatible = "raritan,kira100-timer", "faraday,fttmr010";
+			reg = <0x98400000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <14 4>;
+			clocks = <&pclk>;
+			clock-names = "PCLK";
+		};
+
+		watchdog@98500000 {
+			/* "FTWDT101" in Raritan's driver; same registers. Its external clock (WDCR bit 4) is
+			 * 32.768 kHz here, not Gemini's 5 MHz: hw/kernel/patches/0002-*.patch. */
+			compatible = "raritan,kira100-watchdog", "faraday,ftwdt010";
+			reg = <0x98500000 0x1000>;
+			/* px-boot arms it to bound a trial's lifetime. With patch 0006 the driver keeps a running
+			 * watchdog running (WDOG_HW_RUNNING; the kernel doesn't feed it by itself), so that safety
+			 * net stays, and opening /dev/watchdog takes it over. No interrupt: reset only. */
+			clocks = <&pclk>;
+			clock-names = "PCLK";
+			/* also the reboot path (mainline driver has a restart handler) */
+		};
+
+		gpio0: gpio@98700000 {
+			compatible = "faraday,ftgpio010";
+			reg = <0x98700000 0x1000>;	/* registers 0x00-0x44, matches stock's 0x48 */
+			interrupt-parent = <&intc>;
+			interrupts = <30 4>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+		};
+
+		uart0: serial@98200000 {
+			compatible = "ns16550a";
+			reg = <0x98200000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <10 4>;
+			clock-frequency = <18432000>;	/* stock baud_base 1152000 x 16 */
+			reg-shift = <2>;		/* byte accesses (reg-io-width 1), as the stock driver */
+		};
+
+		uart1: serial@99600000 {
+			/* raritan,kira100-uart: no TEMT interrupt, so the RS-485 code releases the driver
+			 * enable on a timer (patch 0007; without it the enable stayed high, trial 12). */
+			compatible = "raritan,kira100-uart", "ns16550a";
+			reg = <0x99600000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <7 4>;
+			clock-frequency = <18432000>;
+			reg-shift = <2>;
+			/* RS-485 to the PSoCs: 57600 8N2 (set by the daemon). The transceiver's driver
+			 * enable is KIRA GPIO 5, high = transmit. The 8250 em485 code drives it through
+			 * mctrl_gpio from the transmitter-empty interrupt, well inside the PSoC's
+			 * ~3 ms reply turnaround. */
+			rts-gpios = <&gpio0 5 0>;
+			linux,rs485-enabled-at-boot-time;
+			rs485-rts-delay = <0 0>;
+			/* The driver takes GPIO 5 as an output, low (receive), so the transceiver doesn't float
+			 * into transmit; nothing is sent until pxd starts. */
+		};
+
+		/* Five FIA320 I2C controllers, 0x1c bytes each (the FTIIC010 register layout), 100 kHz.
+		 * No mainline driver: these nodes are for the driver we write. Bus order is the
+		 * stock /dev/i2c-faraday-N order. */
+		i2c0: i2c@98a00000 {			/* stock faraday-1 */
+			compatible = "faraday,ftiic010";
+			reg = <0x98a00000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <3 4>;
+			clocks = <&pclk>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* The 7-segment displays: Philips SAA1064 LED drivers, not PCF8574 expanders (stock
+			 * libpp_bmc_sensor.so: [reg][val] writes, control 0x17 at reg 0, digits at regs 1-3).
+			 * No Linux driver: rust/px-panel drives them through /dev/i2c-0. Driven by trial 11. */
+			display@38 {			/* 2-digit "channel" display */
+				compatible = "nxp,saa1064";
+				reg = <0x38>;
+			};
+			display@39 {			/* 3-digit "value" display */
+				compatible = "nxp,saa1064";
+				reg = <0x39>;
+			};
+			temperature-sensor@48 {
+				compatible = "ti,tmp101";	/* board temperature (stock "CPU Temp.") */
+				reg = <0x48>;
+			};
+		};
+
+		i2c1: i2c@99300000 {			/* stock faraday-2 */
+			compatible = "faraday,ftiic010";
+			reg = <0x99300000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <20 4>;
+			clocks = <&pclk>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			onewire@18 {
+				compatible = "maxim,ds2482";	/* external environmental sensors */
+				reg = <0x18>;
+			};
+		};
+
+		i2c2: i2c@99000000 {			/* stock faraday-3 */
+			compatible = "faraday,ftiic010";
+			reg = <0x99000000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <15 4>;
+			clocks = <&pclk>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			rtc@6f {
+				/* Intersil/Xicor X1226. Mainline rtc-x1205 only lists the X1205 (same
+				 * family). TODO(verify) compatibility, or write a small driver. */
+				compatible = "intersil,x1226", "xicor,x1205";
+				reg = <0x6f>;
+			};
+			/* its EEPROM answers at 0x57 (stock config_rtceep) */
+		};
+
+		i2c3: i2c@98c00000 {			/* stock faraday-4: unused */
+			compatible = "faraday,ftiic010";
+			reg = <0x98c00000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <9 4>;
+			clocks = <&pclk>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c4: i2c@98900000 {			/* stock faraday-5: unused */
+			compatible = "faraday,ftiic010";
+			reg = <0x98900000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <11 4>;
+			clocks = <&pclk>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+	};
+};

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+/* The installed pxd system: the base device tree (kira100-px.dts) with the root partition writable (JFFS2
+ * /flash: pxd's data, and /uImage for updates) and every kernel log line kept (init and pxd log there). */
+/include/ "kira100-px.dts"
+
+/ {
+	chosen {
+		/* wire.timeout (the w1 core is built in as "wire"): the 1-Wire bus searched every 3 s, as stock does (the kernel's default is 10 s). */
+		bootargs = "console=ttyS0,115200 earlycon printk.time=1 printk.devkmsg=on wire.timeout=3";
+	};
+};
+
+&rootpart {
+	/delete-property/ read-only;
+};

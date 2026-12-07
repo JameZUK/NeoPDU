@@ -1,0 +1,17 @@
+#!/bin/sh
+# Boot the next kernel straight from this one (kexec): no reset, no U-Boot.
+#   px-next /tmp/next.zImage-dtb      (the kernel image, copied over SSH first)
+# It runs from RAM: a reset brings back what U-Boot loads (the flash's /uImage on an installed unit, stock
+# on one that still runs stock).
+# Safety: the hardware watchdog keeps running across the jump (our ftwdt010 driver leaves a running one on,
+# patch 0006). It's restarted here, so the next kernel gets the whole timeout: px-watchdog's 60 s on an
+# installed unit, px-boot's 600 s in a trial started from stock. If that kernel hangs before anything feeds
+# it, the unit resets.
+set -e
+/bin/px-kexec load "$1"
+echo "px: kexec into the next kernel ($(md5sum < "$1" | cut -c1-8))" > /dev/kmsg
+sync
+devmem 0x98500008 32 0x5ab9		# watchdog RESTART: reload LOAD (the timeout above)
+# Stop the MAC first: its receive DMA would otherwise keep writing into buffers the next kernel owns.
+ip link set eth0 down
+exec /bin/px-kexec exec

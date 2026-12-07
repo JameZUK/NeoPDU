@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["px-relay", "px-panel", "px-watchdog", "px-kexec", "pxd"]
+default-members = ["px-relay", "px-panel", "px-watchdog", "pxd"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Small, panic-free-by-abort binaries for the PDU.
+[profile.pdu]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

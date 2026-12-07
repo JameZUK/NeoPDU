@@ -1,0 +1,22 @@
+# Buildroot 2021.11 for NeoPDU on the Raritan Dominion PX (Faraday KIRA100: FA526, ARMv4, 32 MB RAM, 8 MB NOR).
+# The C cross-toolchain (GCC 10.3, uClibc-ng 1.0.39, soft-float EABI), static BusyBox and Dropbear. No rootfs or
+# kernel: the kernel is built from Linux 6.18 by hw/kernel/build.sh, and the system by build.sh at the top.
+# @REPO@ is this repository's absolute path, filled in by build.sh.
+BR2_arm=y
+BR2_fa526=y
+BR2_TOOLCHAIN_BUILDROOT=y
+BR2_TOOLCHAIN_BUILDROOT_UCLIBC=y
+BR2_UCLIBC_TARGET_ARCH="arm"
+BR2_KERNEL_HEADERS_4_14=y
+BR2_SOFT_FLOAT=y
+BR2_TARGET_NO_BOOTLOADER=y
+BR2_LINUX_KERNEL_SKIP_LINUX=y
+BR2_ROOTFS_SKELETON_DEFAULT=y
+BR2_PACKAGE_BUSYBOX=y
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="@REPO@/hw/busybox/px.fragment"
+BR2_PACKAGE_DROPBEAR=y
+BR2_PACKAGE_DROPBEAR_DISABLE_REVERSEDNS=y
+BR2_HOST_DIR="$(BASE_DIR)/host"
+BR2_STATIC_LIBS=y
+# Fixes for old sources on hosts whose compiler defaults to C23: hw/buildroot/patches/<package>/*.patch
+BR2_GLOBAL_PATCH_DIR="@REPO@/hw/buildroot/patches"

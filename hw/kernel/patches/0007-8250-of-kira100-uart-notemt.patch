@@ -1,0 +1,36 @@
+From: px research
+Subject: [PATCH] serial: 8250_of: KIRA100 UART: no interrupt on TEMT (RS-485 driver-enable release)
+
+The relay bus on the Dominion PX is RS-485 through UART1, with the driver enable on a GPIO switched
+by the 8250 em485 code. A 16550A raises no interrupt when the shift register empties, so after the
+last THRE interrupt __stop_tx() kept waiting for TEMT and never released the driver enable: the
+transceiver stayed in transmit and the PSoC replies were lost (trial 12). Add a
+raritan,kira100-uart compatible that sets UART_CAP_NOTEMT, so a timer releases it one frame later.
+
+---
+--- a/drivers/tty/serial/8250/8250_of.c	2026-12-06 00:09:31.000000000 +0000
++++ b/drivers/tty/serial/8250/8250_of.c	2026-12-06 22:21:16.630453864 +0000
+@@ -275,6 +275,15 @@
+ 	if (of_property_read_bool(ofdev->dev.of_node, "auto-flow-control"))
+ 		port8250.capabilities |= UART_CAP_AFE;
+ 
++	/*
++	 * Raritan KIRA100: a 16550A whose transmitter-empty condition raises no interrupt. Without
++	 * UART_CAP_NOTEMT the RS-485 code waits for TEMT after the last THRE interrupt and never
++	 * releases the driver enable (the relay bus then can't hear its replies); with it, a timer
++	 * releases it one frame time later.
++	 */
++	if (of_device_is_compatible(ofdev->dev.of_node, "raritan,kira100-uart"))
++		port8250.capabilities |= UART_CAP_FIFO | UART_CAP_NOTEMT;
++
+ 	if (of_property_read_u32(ofdev->dev.of_node,
+ 			"overrun-throttle-ms",
+ 			&port8250.overrun_backoff_time_ms) != 0)
+@@ -369,6 +378,7 @@
+ 	{ .compatible = "ns8250",   .data = (void *)PORT_8250, },
+ 	{ .compatible = "ns16450",  .data = (void *)PORT_16450, },
+ 	{ .compatible = "ns16550a", .data = (void *)PORT_16550A, },
++	{ .compatible = "raritan,kira100-uart", .data = (void *)PORT_16550A, },
+ 	{ .compatible = "ns16550",  .data = (void *)PORT_16550, },
+ 	{ .compatible = "ns16750",  .data = (void *)PORT_16750, },
+ 	{ .compatible = "ns16850",  .data = (void *)PORT_16850, },

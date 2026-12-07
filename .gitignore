@@ -1,0 +1,12 @@
+# Build outputs
+rust/target/
+web/node_modules/
+web/dist/
+build/
+__pycache__/
+
+# Your own build options (hw/kernel/build.sh, tools/make-update.sh): SSH keys, network settings, signing key
+/local.env
+
+# Raritan's firmware, unpacked by tools/lara_split.py for the px-boot tests: Raritan's files, never committed
+firmware/

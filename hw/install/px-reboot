@@ -1,0 +1,10 @@
+#!/bin/sh
+# Clean restart: pxd saves its state and stops, the flash is synced and made read-only, then a watchdog reset.
+echo "px: reboot requested" > /dev/kmsg
+touch /tmp/pxd-stop
+killall -TERM pxd 2>/dev/null
+i=0
+while pidof pxd >/dev/null && [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done
+sync
+mount -o remount,ro /flash 2>/dev/null
+exec /sbin/px-reset

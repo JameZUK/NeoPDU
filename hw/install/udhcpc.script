@@ -1,0 +1,43 @@
+#!/bin/sh
+# udhcpc events. Without a lease the unit keeps its configured address (rcS), so it's always reachable.
+# /tmp/network.env: the settings rcS chose (validated there). /tmp/network.state: what's in use, for pxd.
+. /tmp/network.env
+say() { echo "px-net: $*" > /dev/kmsg; }
+resolv() {
+    : > /etc/resolv.conf.new
+    [ -n "$domain" ] && echo "search $domain" >> /etc/resolv.conf.new
+    for d in "$@"; do echo "nameserver $d" >> /etc/resolv.conf.new; done
+    mv /etc/resolv.conf.new /etc/resolv.conf
+}
+fallback() {
+    ip -4 addr flush dev eth0
+    ip addr add "$ADDRESS" dev eth0
+    [ -n "$GATEWAY" ] && ip route replace default via "$GATEWAY"
+    domain="" resolv $DNS
+    printf 'source=fallback\naddress=%s\ngateway=%s\n' "$ADDRESS" "$GATEWAY" > /tmp/network.state
+}
+have() { ip -4 addr show dev eth0 | grep -q "inet $1 "; }
+case "$1" in
+deconfig)
+    # At start, and when a lease ends: back to the configured address unless that's what we have.
+    have "$ADDRESS" || { fallback; say "no lease: $ADDRESS"; }
+    ;;
+bound|renew)
+    if ! have "$ip/$mask"; then
+        ip -4 addr flush dev eth0
+        ip addr add "$ip/$mask" dev eth0
+        say "lease $ip/$mask"
+    fi
+    gw=${router%% *}
+    [ -n "$gw" ] && ip route replace default via "$gw"
+    [ -n "$dns" ] && resolv $dns
+    printf 'source=dhcp\naddress=%s\ngateway=%s\nlease=%s\nsince=%s\nserver=%s\n' "$ip/$mask" "$gw" "$lease" \
+        "$(cut -d. -f1 /proc/uptime)" "$serverid" > /tmp/network.state
+    if [ -n "$ntpsrv" ] && [ "$ntpsrv" != "$(cat /tmp/ntp-servers 2>/dev/null)" ]; then
+        echo "$ntpsrv" > /tmp/ntp-servers
+        killall ntpd 2>/dev/null
+        say "ntp servers from dhcp: $ntpsrv"
+    fi
+    ;;
+esac
+exit 0

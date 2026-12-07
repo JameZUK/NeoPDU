@@ -1,0 +1,8 @@
+# BusyBox init for the installed pxd system.
+::sysinit:/etc/init.d/rcS
+::respawn:/sbin/px-watchdog
+::respawn:/etc/pxd-run
+::respawn:/etc/sshd-run
+ttyS0::respawn:-/bin/sh
+::ctrlaltdel:/sbin/px-reboot
+::shutdown:/bin/umount -a -r

@@ -1,0 +1,158 @@
+#!/bin/sh
+# Boot of the installed pxd system (kernel + this initramfs from /uImage, behind px-boot).
+# Order: /flash first (it holds the network settings saved in the web UI), then the network and SSH. Nothing on
+# /flash can lock us out: a failed mount or a bad settings file means the built-in settings (/etc/network.conf),
+# and settings changed in the web UI are tried for 10 minutes before they're kept (rust/pxd/src/net.rs).
+# pxd and the SSH server are started by init (inittab: /etc/pxd-run, /etc/sshd-run), after this script.
+/bin/busybox --install -s
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t tmpfs tmp /tmp
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+say() { echo "px: $*" > /dev/kmsg; }
+kmsg() { while IFS= read -r l; do echo "$1: $l" > /dev/kmsg; done; }
+
+say "=== $(uname -r) $(cat /etc/px-build) up; clock $(date -u '+%F %T') UTC"
+
+# /flash: mtd1 "root", JFFS2. Read-write only if it's our filesystem (PXD-ROOT): the same kernel run as a
+# RAM trial on a stock unit must not write the stock filesystem.
+mkdir -p /flash
+if mount -t jffs2 -o ro mtd:root /flash; then
+    if [ -f /flash/PXD-ROOT ]; then
+        if mount -o remount,rw /flash; then
+            echo rw > /tmp/flash-mode
+            say "/flash: pxd root, read-write ($(df -k /flash | awk 'NR==2 {print $4}') KB free)"
+        else
+            echo ro > /tmp/flash-mode
+            say "/flash: pxd root, but the read-write remount failed: running without persistence"
+        fi
+    else
+        echo foreign > /tmp/flash-mode
+        say "/flash: not a pxd root (stock?): mounted read-only, pxd data in RAM"
+    fi
+else
+    echo none > /tmp/flash-mode
+    say "/flash: mount failed: pxd data in RAM"
+fi
+
+# Network settings: KEY=value files, parsed with a whitelist and never sourced. netconf FILE sets HOSTNAME, DHCP,
+# ADDRESS, GATEWAY, DNS and NTP only if every value passes (pxd validates them properly; this guards the shell).
+netconf() {
+    local h= d= a= g= n= t= k v
+    while IFS='=' read -r k v; do
+        case "$k" in
+        HOSTNAME) h=$v ;; DHCP) d=$v ;; ADDRESS) a=$v ;; GATEWAY) g=$v ;; DNS) n=$v ;; NTP) t=$v ;;
+        esac
+    done < "$1" || return 1
+    case "$h" in '' | -* | *- | *[!A-Za-z0-9-]*) return 1 ;; esac
+    [ ${#h} -le 63 ] || return 1
+    case "$d" in yes | no) ;; *) return 1 ;; esac
+    case "$a" in *[!0-9./]* | */*/* | /* | */) return 1 ;; */*) ;; *) return 1 ;; esac
+    case "$g" in *[!0-9.]*) return 1 ;; esac
+    case "$n" in *[!0-9.\ ]*) return 1 ;; esac
+    case "$t" in *[!A-Za-z0-9.\ -]*) return 1 ;; esac
+    HOSTNAME=$h DHCP=$d ADDRESS=$a GATEWAY=$g DNS=$n NTP=$t
+}
+D=/flash/data
+mode=$(cat /tmp/flash-mode)
+[ "$mode" = rw ] && mkdir -p $D
+# The first start after stock's own updater installed NeoPDU: it keeps stock's /config (here /flash/config). Its
+# network settings become this unit's, once, so the PDU comes back at the address it had (pxd --stock-network).
+if [ "$mode" = rw ] && [ -f "/flash/config/!config" ] && [ ! -e $D/network.conf ] && [ ! -e $D/stock-network.done ]; then
+    pxd=/flash/system/pxd
+    [ -x $pxd ] || pxd=/usr/bin/pxd
+    if $pxd --stock-network /flash/config > $D/network.conf.new 2> /tmp/stock-network.log; then
+        mv $D/network.conf.new $D/network.conf
+        say "network: stock's settings carried over"
+    else
+        rm -f $D/network.conf.new
+        say "network: stock's settings not carried over: built-in settings"
+    fi
+    while IFS= read -r l; do say "network: $l"; done < /tmp/stock-network.log
+    : > $D/stock-network.done
+    sync
+fi
+netconf /etc/network.conf || say "network: the built-in settings don't parse"
+src=built-in
+if [ "$mode" = rw ]; then
+    # A trial lasts one boot. Settings still on trial now weren't kept before this restart (the timer below, Undo,
+    # Restart, a power cut, the watchdog), so they're undone: someone locked out can power-cycle to get back.
+    if [ -f $D/network.trying ]; then
+        mv $D/network.trying $D/network.rejected
+        say "network: the settings on trial weren't kept before this restart: back to the previous ones"
+    fi
+    # Saved in the web UI since the last boot: try them (pxd confirms them, or the timer below undoes them).
+    [ -f $D/network.next ] && mv $D/network.next $D/network.trying
+    if [ -f $D/network.trying ]; then
+        if netconf $D/network.trying; then
+            src=trying
+        else
+            mv $D/network.trying $D/network.rejected
+            say "network: the new settings don't parse: not used"
+        fi
+    fi
+fi
+if [ $src = built-in ] && [ "$mode" = rw -o "$mode" = ro ] && [ -f $D/network.conf ]; then
+    if netconf $D/network.conf; then src=saved; else say "network: $D/network.conf doesn't parse: built-in settings"; fi
+fi
+hostname "$HOSTNAME"
+# For /etc/udhcpc.script (the values passed netconf, so they hold no quotes).
+printf "HOSTNAME='%s'\nDHCP='%s'\nADDRESS='%s'\nGATEWAY='%s'\nDNS='%s'\nNTP='%s'\n" \
+    "$HOSTNAME" "$DHCP" "$ADDRESS" "$GATEWAY" "$DNS" "$NTP" > /tmp/network.env
+say "network: $src settings: $HOSTNAME, $([ "$DHCP" = yes ] && echo "DHCP (until a lease:" || echo "static ($ADDRESS")$([ "$DHCP" = yes ] && echo " $ADDRESS")${GATEWAY:+ via $GATEWAY})"
+
+# The MAC address lives in U-Boot's environment (ethaddr=). The driver won't change a running interface's
+# address (a trial kernel's netconsole keeps eth0 up), so set it with the link down.
+mac=$(strings /dev/mtd0 2>/dev/null | grep -m1 '^ethaddr=' | cut -d= -f2)
+ip link set eth0 down
+if [ -n "$mac" ] && ip link set eth0 address "$mac"; then say "eth0 MAC $mac"; else say "eth0: no MAC from U-Boot"; fi
+if ! ip addr add "$ADDRESS" dev eth0; then say "eth0: can't use $ADDRESS"; fi
+ip link set eth0 up
+[ -n "$GATEWAY" ] && ip route replace default via "$GATEWAY"
+: > /etc/resolv.conf
+for d in $DNS; do echo "nameserver $d" >> /etc/resolv.conf; done
+printf 'source=%s\naddress=%s\ngateway=%s\n' "$([ "$DHCP" = yes ] && echo fallback || echo static)" \
+    "$ADDRESS" "$GATEWAY" > /tmp/network.state
+if [ "$DHCP" = yes ]; then
+    # Retries forever in the background; /etc/udhcpc.script keeps ADDRESS while there's no lease.
+    ( udhcpc -f -i eth0 -s /etc/udhcpc.script -x "hostname:$HOSTNAME" -O ntpsrv -A 30 2>&1 | kmsg udhcpc ) &
+fi
+if [ $src = trying ]; then
+    echo $(( $(cut -d. -f1 /proc/uptime) + 600 )) > /tmp/network-trial-until
+    say "network: new settings on trial: keep them in the web UI within 10 minutes, or they're undone"
+    ( sleep 600
+      if [ -f $D/network.trying ]; then
+          mv $D/network.trying $D/network.rejected
+          sync
+          say "network: the new settings weren't kept: restarting with the previous ones"
+          /sbin/px-reboot
+      fi ) &
+fi
+
+# SSH (key only) as set in the web UI: /etc/sshd-run follows /tmp/ssh-on. No setting saved: the image's own
+# (/etc/ssh.conf: on in an image built with keys, off in one without; no file at all: on). Keys saved in the web
+# UI replace the ones built into this image.
+ssh_conf=/etc/ssh.conf
+case "$(cat /tmp/flash-mode)" in rw | ro)
+    [ -f $D/ssh.conf ] && ssh_conf=$D/ssh.conf
+    if [ -f $D/authorized_keys ]; then
+        cp $D/authorized_keys /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
+    fi ;;
+esac
+grep -qx 'ENABLED=no' $ssh_conf 2>/dev/null || touch /tmp/ssh-on
+say "ssh: $([ -e /tmp/ssh-on ] && echo on || echo off) (setting), $(grep -c . /root/.ssh/authorized_keys 2>/dev/null || echo 0) key(s)"
+
+# Hardware watchdog: px-watchdog (inittab, after this script) takes it over from px-boot (600 s): 60 s, fed
+# while the kernel, user space and pxd are healthy; a hung pxd is restarted, one that can't be resets the
+# controller (rust/px-watchdog).
+
+# Time: the RTC set the clock at boot; ntpd keeps it right and writes it back (/etc/ntp-event).
+echo "$NTP" > /tmp/ntp-servers
+( while true; do
+    set --
+    for s in $(cat /tmp/ntp-servers); do set -- "$@" -p "$s"; done
+    if [ $# -gt 0 ]; then ntpd -n -S /etc/ntp-event "$@" 2>&1 | kmsg ntpd; sleep 5; else sleep 30; fi
+done ) &
+say "=== boot done"

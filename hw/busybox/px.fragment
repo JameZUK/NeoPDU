@@ -1,0 +1,11 @@
+# BusyBox applets added for the installed pxd system (on top of Buildroot's package/busybox/busybox.config).
+# Writing the root partition (install, update, back to stock): flashcp erases, writes and verifies.
+CONFIG_FLASHCP=y
+CONFIG_FLASH_ERASEALL=y
+CONFIG_FLASH_UNLOCK=y
+CONFIG_FLASH_LOCK=y
+# Clock: the RTC sets it at boot, ntpd keeps it right.
+CONFIG_NTPD=y
+CONFIG_FEATURE_NTPD_SERVER=n
+CONFIG_FEATURE_NTPD_CONF=n
+CONFIG_TIMEOUT=y
