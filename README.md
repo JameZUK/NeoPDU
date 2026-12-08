@@ -73,7 +73,7 @@ there with the installer.
 | Model | Outlets | Status |
 |---|---|---|
 | DPCR8A-16 | 8, metered | **Works.** In daily use |
-| DPXR20A-16 | 20 | **Runs.** Outlet states and metering correct; switching not exercised yet |
+| DPXR20A-16 | 20 | **Works.** In daily use |
 | Other first-generation PX models | | Not yet: [tell us about yours](https://github.com/JameZUK/NeoPDU/wiki/Supported-hardware) |
 
 The newer PX2 and PX3 families are different hardware and aren't supported.
