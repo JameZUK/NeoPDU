@@ -33,7 +33,7 @@
       { id: 'users', label: 'Users', admin: true, c: Users },
       { id: 'tokens', label: 'API tokens', admin: true, c: Tokens },
       { id: 'certificate', label: 'HTTPS certificate', admin: true, c: Certificate },
-      { id: 'ssh', label: 'SSH', admin: true, c: Ssh },
+      { id: 'ssh', label: 'SSH and console', admin: true, c: Ssh },
     ] },
     { group: 'Maintenance', items: [
       { id: 'firmware', label: 'Firmware', admin: true, c: Firmware },

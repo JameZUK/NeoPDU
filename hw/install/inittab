@@ -3,6 +3,8 @@
 ::respawn:/sbin/px-watchdog
 ::respawn:/etc/pxd-run
 ::respawn:/etc/sshd-run
-ttyS0::respawn:-/bin/sh
+# The serial console (the front RJ-45 port): a shell, the console password first, or nothing, as set in the web UI;
+# whatever the setting, the way back when pxd keeps failing (rust/px-console).
+ttyS0::respawn:/sbin/px-console
 ::ctrlaltdel:/sbin/px-reboot
 ::shutdown:/bin/umount -a -r

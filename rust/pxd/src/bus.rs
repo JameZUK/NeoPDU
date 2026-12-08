@@ -52,9 +52,35 @@ pub fn control_byte(current: u8, on: bool) -> u8 {
     }
 }
 
+/// `current` with the LED blink bit set or cleared, and nothing else changed: never the relay.
+pub fn with_blink(current: u8, on: bool) -> u8 {
+    if on {
+        current | bits::LED_BLINK
+    } else {
+        current & !bits::LED_BLINK
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blink_changes_only_its_bit() {
+        for b in 0..=255u8 {
+            for on in [false, true] {
+                let x = with_blink(b, on);
+                assert_eq!(x & !bits::LED_BLINK, b & !bits::LED_BLINK, "{b:#04x}");
+                assert_eq!(x & bits::LED_BLINK != 0, on);
+            }
+        }
+        assert_eq!(with_blink(0x11, true), 0x51, "on, blinking");
+        assert_eq!(
+            with_blink(0x20, true),
+            0x60,
+            "off, blinking (the LED proof's byte)"
+        );
+    }
 
     #[test]
     fn stock_control_bytes() {

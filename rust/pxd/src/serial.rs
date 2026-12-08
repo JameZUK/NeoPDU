@@ -177,6 +177,12 @@ impl Bus for SerialBus {
     }
 
     fn write_reg(&mut self, addr: u8, reg: u8, value: u8) -> Result<bool, BusError> {
+        // A wrong index could start a board's bootloader or rewrite its calibration (regs::host_may_write).
+        if !regs::host_may_write(reg) {
+            return Err(BusError::Io(format!(
+                "refused: register {reg:#04x} isn't one pxd may write"
+            )));
+        }
         let req = cmd::write(reg, &[value]).map_err(|e| BusError::Io(format!("{e:?}")))?;
         self.stats.writes += 1;
         let acked = matches!(self.exchange(addr, req.as_bytes())?,

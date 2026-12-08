@@ -56,6 +56,10 @@ pub struct SshPart {
     pub enabled: bool,
     /// `authorized_keys` lines.
     pub keys: Vec<String>,
+    /// The serial console's mode (off, password, open); its password is sealed (`Secret::console_password`).
+    /// Absent in a backup from before 0.2.0: the console is left as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<String>,
 }
 
 /// The sealed part: how its key is made, and the ciphertext (base64).
@@ -83,6 +87,9 @@ pub struct Secret {
     pub smtp_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<Pem>,
+    /// The serial console password's hash (Argon2id), if one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,6 +281,7 @@ mod tests {
             mqtt_password: Some("pw".into()),
             smtp_password: None,
             certificate: None,
+            console_password: Some("$argon2id$v=19$m=1536,t=2,p=1$c2FsdHNhbHQ$aGFzaA".into()),
         };
         assert!(seal(&s, "short").is_err());
         let sealed = seal(&s, "correct horse").unwrap();
@@ -281,6 +289,7 @@ mod tests {
         let back = unseal(&sealed, "correct horse").unwrap();
         assert_eq!(back.accounts, s.accounts);
         assert_eq!(back.mqtt_password.as_deref(), Some("pw"));
+        assert_eq!(back.console_password, s.console_password);
         assert!(
             unseal(&sealed, "wrong horse!")
                 .unwrap_err()

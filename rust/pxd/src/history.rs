@@ -421,6 +421,8 @@ mod tests {
                 last_change: None,
                 last_change_by: None,
                 pending: None,
+                identify_until: None,
+                blinking: false,
             }],
             inlet: InletState {
                 power_w: p,

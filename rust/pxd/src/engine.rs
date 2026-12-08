@@ -12,7 +12,7 @@
 //! crash in the middle resumes them instead of leaving outlets off. Commands to one outlet less than
 //! [`MIN_DWELL`] apart wait for it, and the last one wins (a looping automation can't chatter a
 //! relay).
-use crate::bus::{Bus, control_byte};
+use crate::bus::{Bus, control_byte, with_blink};
 use crate::config::{Config, Startup};
 use crate::model::{Alarm, InletState, LogEntry, OutletState, PsocState, State};
 use crate::unix_now;
@@ -63,7 +63,20 @@ pub enum Command {
     },
     /// Off, wait each outlet's cycle delay, on.
     Cycle { outlets: Vec<u8>, by: String },
+    /// Blink the outlets' LEDs for this long (0: stop), to find them in the rack. Switches nothing.
+    Identify {
+        outlets: Vec<u8>,
+        seconds: u32,
+        by: String,
+    },
 }
+
+/// Identify's length when none is given (Home Assistant's button, the UI).
+pub const IDENTIFY_S: u32 = 30;
+/// The longest identify.
+pub const IDENTIFY_MAX_S: u32 = 600;
+/// A blink write the board didn't take is tried again after this.
+const BLINK_RETRY: Duration = Duration::from_secs(10);
 
 /// Why `Shared::send` didn't queue a command.
 #[derive(Debug, PartialEq)]
@@ -517,6 +530,11 @@ pub struct Engine {
     resume: Vec<PendingOn>,
     /// Per board: a write wasn't verified, so the cached image may be wrong: read before trusting it.
     stale: Vec<bool>,
+    /// Per outlet: identify's end.
+    identify: Vec<Option<Instant>>,
+    /// Per outlet: the last blink value written, and when (a board that doesn't take it isn't written
+    /// again for [`BLINK_RETRY`]).
+    blink_sent: Vec<Option<(bool, Instant)>>,
 }
 
 impl Engine {
@@ -570,6 +588,8 @@ impl Engine {
                 last_change: None,
                 last_change_by: None,
                 pending: None,
+                identify_until: None,
+                blinking: false,
             })
             .collect();
         let state = State {
@@ -639,6 +659,8 @@ impl Engine {
             last_switch: vec![None; n],
             resume,
             stale: vec![false; boards],
+            identify: vec![None; n],
+            blink_sent: vec![None; n],
         };
         // Until the boards are read, the saved "on"s are still pending (a save now must keep them).
         *shared.pending_on.lock().unwrap_or_else(|e| e.into_inner()) = engine.resume.clone();
@@ -709,6 +731,7 @@ impl Engine {
         if self.shared.refused().is_none() {
             self.check_resets();
             self.resume_pending();
+            self.sync_blinks();
         }
     }
 
@@ -992,6 +1015,181 @@ impl Engine {
                 }
                 self.publish_pending();
             }
+            Command::Identify {
+                outlets,
+                seconds,
+                by,
+            } => {
+                let mut valid: Vec<u8> = outlets
+                    .into_iter()
+                    .filter(|&n| (1..=n_max).contains(&n))
+                    .collect();
+                valid.sort_unstable();
+                valid.dedup();
+                if valid.is_empty() {
+                    return;
+                }
+                let secs = seconds.min(IDENTIFY_MAX_S);
+                let (end, until) = (
+                    Instant::now() + Duration::from_secs(u64::from(secs)),
+                    unix_now() + u64::from(secs),
+                );
+                {
+                    let mut s = self.shared.state.write().unwrap_or_else(|e| e.into_inner());
+                    for &n in &valid {
+                        let i = usize::from(n) - 1;
+                        self.identify[i] = (secs > 0).then_some(end);
+                        self.blink_sent[i] = None;
+                        s.outlets[i].identify_until = (secs > 0).then_some(until);
+                    }
+                }
+                self.shared.notify(Update::State);
+                let which = if valid.len() == 1 {
+                    format!("outlet {}", valid[0])
+                } else {
+                    format!(
+                        "outlets {}",
+                        valid
+                            .iter()
+                            .map(u8::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                let one = valid.first().copied().filter(|_| valid.len() == 1);
+                self.shared.log(
+                    "switch",
+                    one,
+                    if secs > 0 {
+                        format!("{which}: identify, the LED blinking for {secs} s")
+                    } else {
+                        format!("{which}: identify stopped")
+                    },
+                    Some(by),
+                );
+                self.sync_blinks();
+                let missed: Vec<u8> = valid
+                    .into_iter()
+                    .filter(|&n| self.blinking(n) != Some(self.want_blink(n)))
+                    .collect();
+                if !missed.is_empty() {
+                    self.shared.log(
+                        "error",
+                        one,
+                        format!(
+                            "identify: the LED of outlet{} {} didn't follow (its board didn't take the write); tried again in {} s",
+                            if missed.len() == 1 { "" } else { "s" },
+                            missed
+                                .iter()
+                                .map(u8::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            BLINK_RETRY.as_secs()
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether outlet `n`'s LED should blink: identify, or a current alarm (stock blinks it from the
+    /// upper warning threshold up).
+    fn want_blink(&self, n: u8) -> bool {
+        let i = usize::from(n) - 1;
+        self.identify.get(i).is_some_and(Option::is_some)
+            || self
+                .shared
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .outlets
+                .get(i)
+                .is_some_and(|o| o.alarm != Alarm::None)
+    }
+
+    /// Outlet `n`'s blink bit as last read; None if its board isn't answering.
+    fn blinking(&self, n: u8) -> Option<bool> {
+        let (ci, _, k) = self.locate(n)?;
+        self.images[ci]
+            .map(|img| img.reg(regs::outlet_control(k)) & px_relay::regs::bits::LED_BLINK != 0)
+    }
+
+    /// Identifies that have run their time end; then every outlet's LED is brought in step with
+    /// [`Self::want_blink`]. Nothing is written while switching is off.
+    fn sync_blinks(&mut self) {
+        if self.shared.refused().is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let ended: Vec<usize> = (0..self.identify.len())
+            .filter(|&i| self.identify[i].is_some_and(|t| t <= now))
+            .collect();
+        if !ended.is_empty() {
+            let mut s = self.shared.state.write().unwrap_or_else(|e| e.into_inner());
+            for &i in &ended {
+                self.identify[i] = None;
+                self.blink_sent[i] = None;
+                s.outlets[i].identify_until = None;
+            }
+            drop(s);
+            self.shared.notify(Update::State);
+        }
+        for n in 1..=self.n_outlets() {
+            let want = self.want_blink(n);
+            let Some(have) = self.blinking(n) else {
+                continue;
+            };
+            let i = usize::from(n) - 1;
+            let tried = self.blink_sent[i]
+                .is_some_and(|(v, t)| v == want && now.duration_since(t) < BLINK_RETRY);
+            if have != want && !tried {
+                self.blink_sent[i] = Some((want, now));
+                self.write_blink(n, want);
+            }
+        }
+    }
+
+    /// Set or clear outlet `n`'s LED blink bit, nothing else. The byte is read from the board just
+    /// before (not the cached image), so the relay bit written back is the board's own; a board that
+    /// shows a reset is left to `check_resets`. Returns true if the board reads back the new byte.
+    fn write_blink(&mut self, n: u8, on: bool) -> bool {
+        let Some((ci, addr, local)) = self.locate(n) else {
+            return false;
+        };
+        let reg = regs::outlet_control(local);
+        let Ok(img) = self.bus.read_block(addr) else {
+            self.stale[ci] = true;
+            return false;
+        };
+        self.images[ci] = Some(img);
+        self.stale[ci] = false;
+        if img.reg(regs::RESET_FLAG) != 0 {
+            return false;
+        }
+        let current = img.reg(reg);
+        let target = with_blink(current, on);
+        if target == current {
+            return true;
+        }
+        let _ = self.bus.write_reg(addr, reg, target);
+        std::thread::sleep(RELAY_SETTLE);
+        match self.bus.read_block(addr) {
+            Ok(back) => {
+                self.images[ci] = Some(back);
+                let ok = back.reg(reg) == target;
+                if ok {
+                    let mut s = self.shared.state.write().unwrap_or_else(|e| e.into_inner());
+                    s.outlets[usize::from(n) - 1].blinking = on;
+                    drop(s);
+                    self.shared.notify(Update::State);
+                }
+                ok
+            }
+            Err(_) => {
+                self.stale[ci] = true;
+                false
+            }
         }
     }
 
@@ -1062,7 +1260,8 @@ impl Engine {
             );
             return false;
         };
-        let target = control_byte(img.reg(reg), on);
+        // Stock's byte for on or off, with the LED blinking if it should be (identify, an alarm).
+        let target = with_blink(control_byte(img.reg(reg), on), self.want_blink(n));
         if img.reg(reg) == target {
             return true;
         }
@@ -1163,6 +1362,8 @@ impl Engine {
                     continue;
                 };
                 o.on = img.relay_on(k);
+                o.blinking =
+                    img.reg(regs::outlet_control(k)) & px_relay::regs::bits::LED_BLINK != 0;
                 let raw = img.reg(regs::outlet_current(k));
                 o.current_a = if raw == 0 {
                     0.0
@@ -2030,5 +2231,107 @@ mod tests {
             alarm_for(0.1, Alarm::Warning, s.config.read().unwrap().outlet(1), 0.1),
             Alarm::None
         );
+    }
+
+    fn identify(outlets: Vec<u8>, seconds: u32) -> Command {
+        Command::Identify {
+            outlets,
+            seconds,
+            by: "test".into(),
+        }
+    }
+
+    #[test]
+    fn identify_blinks_the_led_and_switches_nothing() {
+        let (mut e, s, sim) = desk(cfg());
+        let relays = |sim: &SimBus| [0u8, 1, 2, 3, 4].map(|k| sim.control(0x20, k) & 1);
+        let before = relays(&sim);
+        // Outlet 1 is on, outlet 5 off.
+        s.send(identify(vec![1, 5], 60)).unwrap();
+        e.step(Duration::from_millis(300));
+        assert_eq!((sim.control(0x20, 0), sim.control(0x20, 4)), (0x51, 0x60));
+        assert_eq!(relays(&sim), before, "no relay touched");
+        let st = s.snapshot();
+        assert!(st.outlets[0].blinking && st.outlets[4].blinking && !st.outlets[1].blinking);
+        let until = st.outlets[0].identify_until.unwrap();
+        assert!((unix_now() + 59..=unix_now() + 60).contains(&until));
+        assert!(
+            s.log_since(0)
+                .iter()
+                .any(|l| l.msg == "outlets 1, 5: identify, the LED blinking for 60 s")
+        );
+        // Polls keep it, and write nothing more.
+        let w = sim.stats().writes;
+        e.poll();
+        e.poll();
+        assert_eq!(sim.stats().writes, w);
+        // Stopped.
+        s.send(identify(vec![5, 1], 0)).unwrap();
+        e.step(Duration::from_millis(300));
+        assert_eq!((sim.control(0x20, 0), sim.control(0x20, 4)), (0x11, 0x20));
+        assert_eq!(relays(&sim), before);
+        assert_eq!(s.snapshot().outlets[0].identify_until, None);
+        assert!(
+            s.log_since(0)
+                .iter()
+                .any(|l| l.msg == "outlets 1, 5: identify stopped")
+        );
+    }
+
+    #[test]
+    fn identify_ends_by_itself_and_survives_switching() {
+        let (mut e, s, sim) = desk(cfg());
+        s.send(identify(vec![6], 2)).unwrap();
+        e.step(Duration::from_millis(100));
+        assert_eq!(sim.control(0x21, 0), 0x60);
+        // Switched on and off while it blinks: stock's bytes, still blinking.
+        s.send(Command::Switch {
+            outlets: vec![6],
+            on: true,
+            by: "test".into(),
+        })
+        .unwrap();
+        e.step(Duration::from_millis(100));
+        assert_eq!(sim.control(0x21, 0), 0x51);
+        std::thread::sleep(Duration::from_millis(2100));
+        e.poll();
+        assert_eq!(sim.control(0x21, 0), 0x11, "ended: on, not blinking");
+        assert_eq!(s.snapshot().outlets[5].identify_until, None);
+        assert!(!s.snapshot().outlets[5].blinking);
+    }
+
+    #[test]
+    fn a_current_alarm_blinks_the_led_as_stock_does() {
+        let mut c = cfg();
+        c.outlets[0].current_warn_a = Some(0.25);
+        let (mut e, s, sim) = desk(c);
+        assert_eq!(s.snapshot().outlets[0].alarm, Alarm::Warning);
+        assert_eq!(sim.control(0x20, 0), 0x51, "on, blinking");
+        assert!(s.snapshot().outlets[0].blinking);
+        // The threshold raised: the alarm ends, and so does the blink.
+        s.config.write().unwrap().outlets[0].current_warn_a = Some(1.0);
+        e.poll();
+        e.poll();
+        assert_eq!(s.snapshot().outlets[0].alarm, Alarm::None);
+        assert_eq!(sim.control(0x20, 0), 0x11);
+    }
+
+    #[test]
+    fn no_blink_is_written_while_switching_is_off() {
+        let sim = SimBus::new(Model::Px10x2, &[], &[]);
+        let (mut e, s) = Engine::new(
+            Box::new(sim.clone()),
+            Model::Px8x1,
+            cfg(),
+            Persist::default(),
+        );
+        e.poll();
+        assert!(s.refused().is_some());
+        assert!(matches!(
+            s.send(identify(vec![1], 30)),
+            Err(Refused::Off(_))
+        ));
+        e.poll();
+        assert_eq!(sim.stats().writes, 0);
     }
 }

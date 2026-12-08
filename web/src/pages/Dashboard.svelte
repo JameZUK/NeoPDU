@@ -9,10 +9,17 @@
   import { ui } from '../lib/ui.svelte';
   import { nav } from '../lib/router.svelte';
   import { reading, statusText, tone } from '../lib/sensors';
+  import { IDENTIFY_S } from '../lib/actions';
 
   let groups = $state<Group[]>([]);
   $effect(() => { api.groups().then((g) => (groups = g)).catch(() => {}); });
   const critical = (g: Group) => g.members.filter((m) => live.outlets.find((o) => o.n === m)?.critical);
+  async function groupIdentify(g: Group) {
+    try {
+      await api.groupIdentify(g.id, IDENTIFY_S);
+      ui.toast(`${g.name}: the LEDs of outlets ${outletList(g.members)} blink for ${IDENTIFY_S} s`);
+    } catch (e) { ui.toast(e instanceof ApiError ? e.message : 'Request failed', 'error'); }
+  }
   async function groupAction(g: Group, action: 'on' | 'off' | 'cycle') {
     const crit = critical(g);
     const note = !crit.length ? ''
@@ -89,6 +96,7 @@
                 <button class="small" onclick={() => groupAction(g, 'on')}>All on</button>
                 <button class="small danger" disabled={critical(g).length === g.members.length} title={critical(g).length === g.members.length ? 'Every member is critical: only cycled' : undefined} onclick={() => groupAction(g, 'off')}>All off</button>
                 <button class="small" onclick={() => groupAction(g, 'cycle')}>Cycle</button>
+                <button class="small ghost" title="Blink the members’ LEDs for {IDENTIFY_S} s, to find them in the rack" onclick={() => groupIdentify(g)}>Identify</button>
               </div>
             {/if}
           </div>

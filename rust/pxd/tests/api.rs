@@ -68,6 +68,7 @@ fn start() -> Srv {
         started: std::time::Instant::now(),
         net: pxd::net::Net::sim(&data),
         ssh: pxd::ssh::Ssh::sim(&data),
+        console: pxd::console::Console::sim(&data),
         reboot: None,
         updates: Arc::new(pxd::update::Updates::sim(&data)),
         tls: Arc::new(pxd::tls::Tls::open(&data, "pdu").unwrap().0),
@@ -209,6 +210,31 @@ fn api_end_to_end() {
     );
     let (_, _, b) = req(&s, "GET", "/api/v1/outlets/4", &[&ck], "");
     assert!(b.contains(r#""on":true"#), "{b}");
+
+    // Identify: the LED blinks, nothing is switched; seconds only with identify, at most 600.
+    let act = |body: &str| {
+        req(
+            &s,
+            "POST",
+            "/api/v1/outlets/4/actions",
+            &[&ck, "X-PXD: 1"],
+            body,
+        )
+        .0
+    };
+    assert_eq!(act(r#"{"action":"on","seconds":5}"#), 400);
+    assert_eq!(act(r#"{"action":"identify","seconds":601}"#), 400);
+    assert_eq!(act(r#"{"action":"identify","seconds":20}"#), 202);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.sim.control(0x20, 3), 0x51, "on, and blinking");
+    let (_, _, b) = req(&s, "GET", "/api/v1/outlets/4", &[&ck], "");
+    assert!(
+        b.contains(r#""blinking":true"#) && b.contains(r#""identify_until":17"#),
+        "{b}"
+    );
+    assert_eq!(act(r#"{"action":"identify","seconds":0}"#), 202);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.sim.control(0x20, 3), 0x11);
 
     let (st, _, _) = req(
         &s,
@@ -605,6 +631,49 @@ fn api_end_to_end() {
         std::fs::read_to_string(s.data.join("network.conf"))
             .unwrap()
             .contains("DHCP=no\nADDRESS=192.0.2.50/24\n")
+    );
+
+    // The serial console: admin only; off until set; password mode needs a password.
+    assert_eq!(
+        req(&s, "GET", "/api/v1/settings/console", &[&bob], "").0,
+        403
+    );
+    let (st, _, b) = req(&s, "GET", "/api/v1/settings/console", &[&ck], "");
+    assert!(
+        st == 200 && b.contains(r#""mode":"off""#) && b.contains(r#""password_set":false"#),
+        "{b}"
+    );
+    let put = |body: &str| {
+        req(
+            &s,
+            "PUT",
+            "/api/v1/settings/console",
+            &[&ck, "X-PXD: 1"],
+            body,
+        )
+    };
+    assert_eq!(put(r#"{"mode":"password"}"#).0, 400);
+    assert_eq!(put(r#"{"mode":"password","password":"short"}"#).0, 400);
+    let (st, _, b) = put(r#"{"mode":"password","password":"console pw 1"}"#);
+    assert!(st == 200 && b.contains(r#""password_set":true"#), "{b}");
+    let conf = std::fs::read_to_string(s.data.join("console.conf")).unwrap();
+    assert!(conf.starts_with("MODE=password\nHASH=$argon2id$"), "{conf}");
+    let forget = |ck: &str| {
+        req(
+            &s,
+            "DELETE",
+            "/api/v1/settings/console/password",
+            &[ck, "X-PXD: 1"],
+            "",
+        )
+    };
+    assert_eq!(forget(&ck).0, 409, "in use");
+    assert_eq!(put(r#"{"mode":"off"}"#).0, 200);
+    let (st, _, b) = forget(&ck);
+    assert!(st == 200 && b.contains(r#""password_set":false"#), "{b}");
+    assert_eq!(
+        std::fs::read_to_string(s.data.join("console.conf")).unwrap(),
+        "MODE=off\n"
     );
 
     // SSH: admin only; off, on for a while, keys added and removed.
@@ -1260,6 +1329,17 @@ fn backup_and_restore() {
         r#"{"name":"viewer1","role":"viewer","password":"viewer pass"}"#,
     );
     assert_eq!(st, 201);
+    assert_eq!(
+        req(
+            &s,
+            "PUT",
+            "/api/v1/settings/console",
+            &w,
+            r#"{"mode":"password","password":"console pw 1"}"#
+        )
+        .0,
+        200
+    );
 
     // Settings only: readable, nothing secret in it.
     let (st, head, plain) = req(&s, "POST", "/api/v1/backup", &w, "");
@@ -1276,6 +1356,7 @@ fn backup_and_restore() {
     }
     let pb = json(&plain);
     assert_eq!(pb["format"], "neopdu-backup");
+    assert_eq!(pb["ssh"]["console"], "password");
     assert_eq!(pb["settings"]["outlets"][1]["name"], "Monitors");
     // With a passphrase: sealed, still nothing readable.
     assert_eq!(
@@ -1323,6 +1404,23 @@ fn backup_and_restore() {
         200
     );
     assert_eq!(req(&s, "DELETE", "/api/v1/users/viewer1", &w, "").0, 200);
+    let console_hash = || {
+        let t = std::fs::read_to_string(s.data.join("console.conf")).unwrap();
+        t.lines()
+            .find_map(|l| l.strip_prefix("HASH=").map(str::to_string))
+    };
+    let first_hash = console_hash().unwrap();
+    assert_eq!(
+        req(
+            &s,
+            "PUT",
+            "/api/v1/settings/console",
+            &w,
+            r#"{"mode":"open","password":"console pw 2"}"#
+        )
+        .0,
+        200
+    );
 
     let restore = |b: &serde_json::Value, extra: &str| {
         let body = format!(r#"{{"backup":{b}{extra}}}"#);
@@ -1401,6 +1499,14 @@ fn backup_and_restore() {
         std::fs::read_to_string(s.data.join("mqtt-password")).unwrap(),
         "mq-secret"
     );
+    // The console: its mode and the backup's password.
+    assert!(
+        std::fs::read_to_string(s.data.join("console.conf"))
+            .unwrap()
+            .starts_with("MODE=password\n")
+    );
+    assert_eq!(console_hash().as_deref(), Some(first_hash.as_str()));
+    assert!(px_console::verify(&first_hash, "console pw 1"));
     // Everyone was signed out; the backup's accounts sign in.
     assert_eq!(
         req(&s, "GET", "/api/v1/outlets/2", &[ck.as_str()], "").0,
@@ -1588,7 +1694,7 @@ fn firmware_update_on_trial() {
         ("index.html".to_string(), b"<html>new".to_vec()),
         ("assets/app-1.js.gz".to_string(), vec![0x1f, 0x8b, 8, 0]),
     ];
-    let update = |commit: &str| pxd::update::make(&fake_pxd(commit), &www, None).unwrap();
+    let update = |commit: &str| pxd::update::make(&fake_pxd(commit), &www, None, None).unwrap();
 
     let v = status();
     assert_eq!(v["running_from"], "system_image");
@@ -1742,4 +1848,133 @@ fn firmware_update_on_trial() {
     );
     assert!(!flash.join("pxd").exists());
     assert_eq!(req(&s, "POST", "/api/v1/firmware/revert", &w, "").0, 409);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn system_update_on_trial() {
+    use pxd::sysupdate::{COMPATIBLE, fake};
+    let s = start();
+    let (_, head, _) = req(
+        &s,
+        "POST",
+        "/api/v1/setup",
+        &["X-PXD: 1"],
+        r#"{"username":"admin","password":"correct horse"}"#,
+    );
+    let ck = cookie_of(&head);
+    let w = [ck.as_str(), "X-PXD: 1"];
+    let json = |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap();
+    let status = || json(&req(&s, "GET", "/api/v1/firmware", &[&ck], "").2);
+    let until = |ok: &dyn Fn(&serde_json::Value) -> bool| {
+        for _ in 0..100 {
+            let v = status();
+            if ok(&v) {
+                return v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("firmware status never got there: {}", status());
+    };
+    let events = || req(&s, "GET", "/api/v1/events", &[&ck], "").2;
+    let www = vec![("index.html".to_string(), b"<html>new".to_vec())];
+    let img = fake::uimage(COMPATIBLE);
+    let update = |commit: &str, stamp: &str| {
+        pxd::update::make(&fake_pxd(commit), &www, Some((&img, stamp)), None).unwrap()
+    };
+    let install = |b: &[u8]| {
+        let (st, _, body) = req_bytes(&s, "POST", "/api/v1/firmware/upload", &w, b);
+        assert_eq!(st, 200, "{body}");
+        let (st, _, body) = req(
+            &s,
+            "POST",
+            "/api/v1/firmware/install",
+            &w,
+            r#"{"allow_unsigned":true}"#,
+        );
+        assert_eq!(st, 202, "{body}");
+    };
+    let (root, marker) = (
+        s.data.join("sim-root"),
+        s.data.join("sim-system-trial.json"),
+    );
+
+    // Uploaded: it says it has a kernel. Another device's kernel is refused.
+    let other = pxd::update::make(
+        &fake_pxd("abcdef0000"),
+        &www,
+        Some((&fake::uimage("acme,other"), "20261209T0000Z 1111111")),
+        None,
+    );
+    assert!(other.unwrap_err().contains("another device"));
+    let (st, _, b) = req_bytes(
+        &s,
+        "POST",
+        "/api/v1/firmware/upload",
+        &w,
+        &update("abcdef1234", "20261209T0000Z 2222222"),
+    );
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(json(&b)["staged"]["kernel"], "20261209T0000Z 2222222");
+    assert!(json(&b)["kernel_build"].is_null());
+
+    // Installed: on trial, kernel and all, with the marker in pxd's data.
+    let (st, _, b) = req(
+        &s,
+        "POST",
+        "/api/v1/firmware/install",
+        &w,
+        r#"{"allow_unsigned":true}"#,
+    );
+    assert_eq!(st, 202, "{b}");
+    let v = until(&|v| v["running_from"] == "trial" && v["phase"] == "idle");
+    assert_eq!(v["trial"]["system"], true);
+    assert_eq!(v["trial"]["kernel"], "20261209T0000Z 2222222");
+    assert!(marker.exists());
+    assert!(events().contains("installed with its kernel: starting it on trial"));
+
+    // Kept: the kernel written as /uImage, its stamp as the system image's; the marker gone.
+    assert_eq!(req(&s, "POST", "/api/v1/firmware/keep", &w, "").0, 202);
+    let v = until(&|v| v["running_from"] != "trial" && v["phase"] == "idle");
+    assert_eq!(std::fs::read(root.join("uImage")).unwrap(), img);
+    assert_eq!(v["system_kernel"], "20261209T0000Z 2222222");
+    assert_eq!(v["kernel_build"], "20261209T0000Z 2222222");
+    assert!(!marker.exists());
+    assert!(!root.join("uImage.new").exists() && !root.join("uImage.old").exists());
+    assert!(events().contains("kept (its program and kernel written to the flash)"));
+
+    // The same again: it's the version running now.
+    let (st, _, b) = req_bytes(
+        &s,
+        "POST",
+        "/api/v1/firmware/upload",
+        &w,
+        &update("abcdef1234", "20261209T0000Z 2222222"),
+    );
+    assert_eq!(st, 200, "{b}");
+    assert!(
+        json(&b)["warnings"].to_string().contains("running now"),
+        "{b}"
+    );
+    assert_eq!(req(&s, "DELETE", "/api/v1/firmware/staged", &w, "").0, 200);
+
+    // Another, undone: a reset (the simulator: what the next pxd does), and the next pxd says so.
+    install(&update("abcdef5678", "20261210T0000Z 3333333"));
+    until(&|v| v["phase"] == "idle" && v["trial"]["build"]["commit"] == "abcdef5678");
+    let (st, _, b) = req(&s, "POST", "/api/v1/firmware/revert", &w, "");
+    assert_eq!(st, 202, "{b}");
+    let v = until(&|v| v["running_from"] != "trial" && v["phase"] == "idle");
+    assert_eq!(v["undone"]["build"]["commit"], "abcdef5678");
+    assert_eq!(v["undone"]["kernel"], "20261210T0000Z 3333333");
+    assert_eq!(v["undone"]["why"], "undone by admin");
+    assert_eq!(std::fs::read(root.join("uImage")).unwrap(), img);
+    assert!(!marker.exists());
+
+    // One not kept within 10 minutes (its clock moved back): undone by itself.
+    install(&update("abcdef4242", "20261211T0000Z 4444444"));
+    until(&|v| v["phase"] == "idle" && v["trial"]["build"]["commit"] == "abcdef4242");
+    std::fs::write(s.data.join("sim-tmp/pxd-update/since"), "0").unwrap();
+    let v = until(&|v| v["running_from"] != "trial" && v["phase"] == "idle");
+    assert_eq!(v["undone"]["why"], "it wasn't kept within 10 minutes");
+    assert_eq!(v["system_kernel"], "20261209T0000Z 2222222");
 }

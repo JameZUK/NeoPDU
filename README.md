@@ -42,7 +42,7 @@ keeps what the hardware is good at: switching, per-outlet metering, sensors and 
   authenticator apps, roles and API tokens. No SNMP, IPMI or telnet.
 - **Outlets your way.** Groups, power-on sequencing, cycling, and "critical" outlets that can only be cycled, never
   switched off, for the network switch the PDU itself depends on.
-- **Safe updates.** A new version runs from memory on trial for ten minutes. Keep it, or it rolls back by itself.
+- **Safe updates**, the kernel included. A new version runs from memory on trial for ten minutes. Keep it, or it rolls back by itself.
 - **Your old settings.** The network settings carry over by themselves. Outlet names, groups, delays, thresholds
   and sensors are imported from the stock firmware's settings in one step after the install.
 

@@ -11,6 +11,8 @@ export interface Outlet {
   current_a: number; voltage_v: number; power_factor: number; power_w: number; apparent_va: number;
   energy_wh: number; max_current_a: number; alarm: Alarm;
   last_change: number | null; last_change_by: string | null; pending: string | null;
+  /** Identify: the LED blinks until this Unix time. blinking: as the board reads back (identify, or a current alarm). */
+  identify_until: number | null; blinking: boolean;
 }
 export interface Inlet {
   voltage_v: number; frequency_hz: number; current_a: number; power_w: number;
@@ -132,6 +134,8 @@ export interface Ssh {
   enabled: boolean; on: boolean; until_left_s: number | null; rescue: boolean; running: boolean; sessions: number;
   keys: SshKey[]; keys_saved: boolean; port: number; max_minutes: number;
 }
+export type ConsoleMode = 'off' | 'password' | 'open';
+export interface SerialConsole { mode: ConsoleMode; password_set: boolean; way_back: boolean; error: string | null }
 export interface User { name: string; role: Role; outlets: number[] | null; mfa: ('totp' | 'passkey')[] }
 export interface Token { id: string; name: string; role: Role; outlets: number[] | null; created: number }
 export interface Me { user: string; role: Role; outlets: number[] | null; recovery_left?: number | null }
@@ -167,11 +171,16 @@ export interface Firmware {
   /** trial: a new version, from RAM; update: the one kept in the flash; system_image: the one built in. */
   running_from: 'trial' | 'update' | 'system_image';
   system_image: Build | null;
+  /** The running kernel's release and build stamp; system_kernel: the stamp of the kernel on the flash. */
   kernel: string | null;
+  kernel_build: string | null;
+  system_kernel: string | null;
   update: { build: Build | null; at: number | null; by: string | null; signed: string | null; disabled: boolean } | null;
-  trial: { build: Build; by: string; at: number; signed: string | null; left_s: number | null } | null;
-  undone: { build: Build; at: number; by: string; why?: string } | null;
-  staged: { build: Build; signed: string | null; unknown_signer: boolean; files: number; size: number; uploaded: number; by: string } | null;
+  /** system: a system update (its kernel is on trial too). */
+  trial: { build: Build; kernel?: string | null; system: boolean; by: string; at: number; signed: string | null; left_s: number | null } | null;
+  undone: { build: Build; kernel?: string | null; at: number; by: string; why?: string } | null;
+  /** kernel: a system update's kernel (its build stamp). */
+  staged: { build: Build; kernel: string | null; signed: string | null; unknown_signer: boolean; files: number; size: number; uploaded: number; by: string } | null;
   phase: 'idle' | 'restarting' | 'keeping' | 'failed';
   error: string | null;
   possible: boolean;
@@ -237,10 +246,17 @@ export const api = {
   setSsh: (enabled: boolean, minutes?: number) => call<Ssh>('PUT', '/settings/ssh', minutes ? { enabled, minutes } : { enabled }),
   addSshKey: (key: string) => call<Ssh>('POST', '/settings/ssh/keys', { key }),
   removeSshKey: (id: string) => call<Ssh>('DELETE', `/settings/ssh/keys/${encodeURIComponent(id)}`),
+  serialConsole: () => call<SerialConsole>('GET', '/settings/console'),
+  setSerialConsole: (mode: ConsoleMode, password?: string) =>
+    call<SerialConsole>('PUT', '/settings/console', password ? { mode, password } : { mode }),
+  forgetConsolePassword: () => call<SerialConsole>('DELETE', '/settings/console/password'),
   historyOutlets: (hours = 24) => call<{ res_s: number; outlets: number[][][] }>('GET', `/history/outlets?hours=${hours}`),
   outlets: () => call<Outlet[]>('GET', '/outlets'),
   action: (n: number, action: 'on' | 'off' | 'cycle') => call<Accepted>('POST', `/outlets/${n}/actions`, { action }),
   bulk: (outlets: number[], action: 'on' | 'off' | 'cycle') => call('POST', '/outlets/actions', { outlets, action }),
+  /** Blink the outlet's LED for this long (0 stops it). */
+  identify: (n: number, seconds: number) => call<Accepted>('POST', `/outlets/${n}/actions`, { action: 'identify', seconds }),
+  groupIdentify: (id: string, seconds: number) => call<Accepted>('POST', `/groups/${encodeURIComponent(id)}/actions`, { action: 'identify', seconds }),
   beeper: (action: 'silence' | 'test') => call('POST', '/beeper/actions', { action }),
   patchOutlet: (n: number, p: Partial<OutletConfig>) => call<OutletConfig>('PATCH', `/outlets/${n}`, p),
   history: (which: number | 'inlet', res: '1m' | '15m', hours: number) =>
@@ -265,7 +281,7 @@ export const api = {
   restore: (p: { backup: unknown; passphrase?: string; parts?: BackupPart[]; apply: boolean }) =>
     call<RestorePreview>('POST', '/backup/restore', p),
   firmware: () => call<Firmware>('GET', '/firmware'),
-  /** The update file as it is (up to 6 MB). */
+  /** The update file as it is (up to 7 MB). */
   uploadFirmware: async (f: File) => {
     const res = await fetch('/api/v1/firmware/upload', {
       method: 'POST', credentials: 'same-origin',

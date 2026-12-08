@@ -637,6 +637,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "px-console"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+]
+
+[[package]]
 name = "px-kexec"
 version = "0.1.0"
 
@@ -654,7 +661,7 @@ version = "0.1.0"
 
 [[package]]
 name = "pxd"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "base64ct",
@@ -665,6 +672,7 @@ dependencies = [
  "hmac",
  "p256",
  "p384",
+ "px-console",
  "px-panel",
  "px-relay",
  "rsa",

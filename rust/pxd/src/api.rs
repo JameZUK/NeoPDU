@@ -26,6 +26,8 @@ pub struct Ctx {
     pub started: std::time::Instant,
     pub net: crate::net::Net,
     pub ssh: crate::ssh::Ssh,
+    /// The serial console's setting.
+    pub console: crate::console::Console,
     /// The HTTPS certificate (also kept with --no-tls, where it isn't served).
     pub tls: Arc<crate::tls::Tls>,
     /// Whether pxd serves HTTPS (false with --no-tls).
@@ -127,7 +129,7 @@ impl Ctx {
     }
 
     pub fn handle(&self, mut req: Request) -> Response {
-        // A firmware update (up to 6 MB) is moved out, not copied.
+        // A firmware update (up to 7 MB) is moved out, not copied.
         let mut upload = (req.method == "POST" && req.path == "/api/v1/firmware/upload")
             .then(|| std::mem::take(&mut req.body));
         let req = req;
@@ -455,6 +457,36 @@ impl Ctx {
                     Err(e) => Response::error(400, &e),
                 }
             }
+            ("GET", ["settings", "console"]) if who.is_admin() => {
+                Response::json(200, &self.console.get())
+            }
+            ("PUT", ["settings", "console"]) if who.is_admin() => {
+                let w: crate::console::Want = match body(&req) {
+                    Ok(w) => w,
+                    Err(r) => return r,
+                };
+                match self.console.set(&w) {
+                    Ok(msg) => {
+                        self.shared.log("config", None, msg, Some(who.name.clone()));
+                        Response::json(200, &self.console.get())
+                    }
+                    Err(e) => Response::error(400, &e),
+                }
+            }
+            ("DELETE", ["settings", "console", "password"]) if who.is_admin() => {
+                match self.console.forget_password() {
+                    Ok(()) => {
+                        self.shared.log(
+                            "config",
+                            None,
+                            "serial console: its password removed".into(),
+                            Some(who.name.clone()),
+                        );
+                        Response::json(200, &self.console.get())
+                    }
+                    Err(e) => Response::error(409, &e),
+                }
+            }
             ("DELETE", ["settings", "ssh", "keys", id]) if who.is_admin() => {
                 match self.ssh.remove_key(id) {
                     Ok(k) => {
@@ -697,7 +729,7 @@ impl Ctx {
                 _,
                 [
                     "settings",
-                    "network" | "ssh" | "tls" | "syslog" | "email",
+                    "network" | "ssh" | "console" | "tls" | "syslog" | "email",
                     ..,
                 ]
                 | ["backup" | "firmware", ..],
@@ -768,6 +800,9 @@ impl Ctx {
         #[derive(Deserialize)]
         struct A {
             action: String,
+            /// identify: how long (0 stops it).
+            #[serde(default)]
+            seconds: Option<u32>,
         }
         let a: A = match body(req) {
             Ok(a) => a,
@@ -784,7 +819,24 @@ impl Ctx {
             return Response::error(403, &format!("not allowed to switch outlet {n}"));
         }
         let by = who.name.clone();
+        if a.seconds.is_some() && a.action != "identify" {
+            return Response::error(400, "seconds only goes with identify");
+        }
         let cmd = match a.action.as_str() {
+            "identify" => {
+                let seconds = a.seconds.unwrap_or(crate::engine::IDENTIFY_S);
+                if seconds > crate::engine::IDENTIFY_MAX_S {
+                    return Response::error(
+                        400,
+                        &format!("seconds: 0 (stop) to {}", crate::engine::IDENTIFY_MAX_S),
+                    );
+                }
+                Command::Identify {
+                    outlets,
+                    seconds,
+                    by,
+                }
+            }
             "on" => Command::Switch {
                 outlets,
                 on: true,
@@ -796,7 +848,7 @@ impl Ctx {
                 by,
             },
             "cycle" => Command::Cycle { outlets, by },
-            _ => return Response::error(400, "action must be on, off or cycle"),
+            _ => return Response::error(400, "action must be on, off, cycle or identify"),
         };
         match self.shared.send(cmd) {
             Ok(left_on) if left_on.is_empty() => Response::json(202, &json!({ "accepted": true })),
@@ -1284,6 +1336,7 @@ impl Ctx {
                         .tls
                         .pem()
                         .map(|(cert, key)| crate::backup::Pem { cert, key }),
+                    console_password: self.console.setting().ok().and_then(|s| s.hash),
                 };
                 match crate::backup::seal(&secret, p) {
                     Ok(s) => Some(s),
@@ -1315,6 +1368,11 @@ impl Ctx {
             ssh: crate::backup::SshPart {
                 enabled: self.ssh.enabled(),
                 keys: self.ssh.key_lines(),
+                console: self
+                    .console
+                    .setting()
+                    .ok()
+                    .map(|s| s.mode.as_str().to_string()),
             },
             secrets,
         };
@@ -1493,6 +1551,30 @@ impl Ctx {
                     changes.push(format!("SSH key removed: {} {}", k.kind, k.comment));
                 }
             }
+            if let Some(m) = &bk.ssh.console {
+                let Some(mode) = px_console::Mode::parse(m) else {
+                    return Response::error(400, &format!("its serial console mode {m:?}?"));
+                };
+                let here = self.console.setting().unwrap_or_default();
+                if mode != here.mode {
+                    changes.push(format!(
+                        "serial console: {}",
+                        crate::console::describe(mode)
+                    ));
+                }
+                let sealed = secret.as_ref().and_then(|s| s.console_password.as_ref());
+                if sealed.is_some_and(|h| here.hash.as_ref() != Some(h)) {
+                    changes.push("serial console password: the backup's".into());
+                } else if mode == px_console::Mode::Password
+                    && sealed.is_none()
+                    && here.hash.is_none()
+                {
+                    warnings.push(
+                        "its serial console asks for a password that isn't here (it's sealed: give the passphrase): the console is left off"
+                            .into(),
+                    );
+                }
+            }
         }
         let empty = backup::Secret::default();
         let s = secret.as_ref().unwrap_or(&empty);
@@ -1604,6 +1686,12 @@ impl Ctx {
             });
             if let Err(e) = r {
                 return fail("SSH settings", e);
+            }
+            if let Some(m) = &bk.ssh.console {
+                let sealed = secret.as_ref().and_then(|s| s.console_password.as_deref());
+                if let Err(e) = self.console.restore(m, sealed) {
+                    return fail("the serial console's setting", e);
+                }
             }
         }
         if has("passwords") {

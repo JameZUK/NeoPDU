@@ -45,7 +45,9 @@ pub const fn outlet_current(k: u8) -> u8 {
 pub const fn outlet_power_factor(k: u8) -> u8 {
     0x07 + 4 * k
 }
-/// "SCB threshold" register of local outlet `k`.
+/// "SCB threshold" register of local outlet `k`: a software circuit breaker's trip level. On fw 0x3e it's
+/// a RAM byte nothing reads (the trip routine is never called), cleared at the board's reset, and stock
+/// never writes it. Never written here either: other board firmware may act on it.
 pub const fn outlet_scb_threshold(k: u8) -> u8 {
     0x08 + 4 * k
 }
@@ -53,6 +55,19 @@ pub const fn outlet_scb_threshold(k: u8) -> u8 {
 pub const fn outlet_control(k: u8) -> u8 {
     0x09 + 4 * k
 }
+/// The only registers a host may write (`01 idx value`): an outlet's control byte, [`CONTROL`] (the
+/// write-enable handshake) and [`RESET_FLAG`]. Others are dangerous on the boards' firmware (0x3e,
+/// disassembled 2026-12-08): 0x1A starts the board's bootloader, 0x1B-0x1E are written to its flash, and
+/// 0x03 or an outlet's current written while write-enabled recalibrates that channel and saves it to flash.
+pub const fn host_may_write(reg: u8) -> bool {
+    if reg == CONTROL || reg == RESET_FLAG {
+        return true;
+    }
+    reg >= outlet_control(0)
+        && reg <= outlet_control(MAX_LOCAL_OUTLETS - 1)
+        && (reg - outlet_control(0)).is_multiple_of(4)
+}
+
 /// Voltage at local outlet `k` (raw).
 pub const fn outlet_voltage(k: u8) -> u8 {
     0x1F + k
@@ -159,6 +174,14 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_control_bytes_and_the_reset_handshake_are_writable() {
+        let want = [0x02, 0x09, 0x0d, 0x11, 0x15, 0x19, 0x25];
+        for r in 0..=0xffu8 {
+            assert_eq!(host_may_write(r), want.contains(&r), "register {r:#04x}");
+        }
+    }
 
     #[test]
     fn outlet_records_tile_without_overlap() {

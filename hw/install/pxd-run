@@ -9,7 +9,9 @@
 #   A new version on trial (the Firmware page) runs from RAM, /tmp/pxd-update, before any of those: pxd
 #   writes it to /flash/pxd only when it's kept (then leaves `kept` there, and this clears the RAM copy).
 #   One that stops quickly three times is cleared, and the version before gets its own three tries;
-#   /tmp/pxd-update-crashed.json tells the next pxd (src/update.rs).
+#   /tmp/pxd-update-crashed.json tells the next pxd (src/update.rs). A system update's (the kernel too, started
+#   by kexec: /tmp/pxd-update/system) means a reset instead, into the flash's kernel; $data/system-trial.crashed
+#   tells the pxd that starts there.
 #   Three quick exits in a row: /tmp/pxd-failing, which turns SSH on whatever its setting (sshd-run); pxd
 #   removes it after two steady minutes.
 kmsg() { while IFS= read -r l; do echo "$1: $l" > /dev/kmsg; done; }
@@ -29,6 +31,11 @@ while true; do
     if [ -e $t/new ]; then rm -f $t/new; fast=0; fi
     if [ -e $t/kept ]; then rm -rf $t; fi
     if [ -e $t ] && [ "$fast" -ge 3 ]; then
+        if [ -e $t/system ]; then
+            echo "px: the system update on trial kept stopping: restarting into the version before" > /dev/kmsg
+            : > "$data/system-trial.crashed"
+            exec /sbin/px-reboot
+        fi
         mv $t/build.json /tmp/pxd-update-crashed.json 2>/dev/null
         rm -rf $t
         fast=0

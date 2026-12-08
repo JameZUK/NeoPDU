@@ -1,6 +1,7 @@
 <script lang="ts">
   // Firmware (GET /firmware and friends): the versions, an update run on trial from RAM, then kept (written to
-  // the flash) or undone. pxd restarts for a new version: the page waits for it and reloads with its web UI.
+  // the flash) or undone. pxd restarts for a new version (a system update's: the PDU, into its kernel): the page
+  // waits for it and reloads with its web UI.
   import { api, ApiError, type Build, type Firmware } from '../../lib/api';
   import { err } from '../../lib/forms';
   import { time, mmss } from '../../lib/format';
@@ -14,8 +15,8 @@
   let warnings = $state<string[]>([]);
   let trust = $state(false);
   let left = $state<number | null>(null);
-  /** Waiting for pxd to come back after a restart (the build it was running before). */
-  let waiting = $state<{ from: string; since: number } | null>(null);
+  /** Waiting for pxd to come back after a restart (the build it was running before; system: the PDU restarts). */
+  let waiting = $state<{ from: string; since: number; system: boolean } | null>(null);
   let input = $state<HTMLInputElement | null>(null);
 
   const label = (b: Build | null | undefined) => (b ? `${b.version}${b.commit ? ` (${b.commit})` : ''}` : 'unknown');
@@ -48,8 +49,8 @@
 
   /** pxd is restarting: wait for it to answer with another version (or the same one from elsewhere), then reload
    * the page so the web UI that came with it is the one shown. */
-  async function awaitRestart(before: Firmware) {
-    waiting = { from: key(before.running) + before.running_from, since: Date.now() };
+  async function awaitRestart(before: Firmware, system = false) {
+    waiting = { from: key(before.running) + before.running_from, since: Date.now(), system };
     await new Promise((r) => setTimeout(r, 3000));
     while (waiting) {
       try {
@@ -59,9 +60,9 @@
           return;
         }
       } catch { /* restarting */ }
-      if (Date.now() - waiting.since > 120_000) {
+      if (Date.now() - waiting.since > (waiting.system ? 240_000 : 120_000)) {
         waiting = null;
-        problem = 'NeoPDU hasn’t come back within two minutes. If it doesn’t answer soon, restart the PDU: the version before comes back.';
+        problem = 'NeoPDU hasn’t come back. If it doesn’t answer soon, restart the PDU: the version before comes back.';
         await load();
         return;
       }
@@ -73,7 +74,7 @@
     const f = (e.currentTarget as HTMLInputElement).files?.[0];
     problem = ''; warnings = []; trust = false;
     if (!f) return;
-    if (f.size > 6 * 1024 * 1024) { problem = 'That file is too large to be a NeoPDU update.'; return; }
+    if (f.size > 7 * 1024 * 1024) { problem = 'That file is too large to be a NeoPDU update.'; return; }
     busy = true;
     try {
       const r = await api.uploadFirmware(f);
@@ -94,9 +95,13 @@
   async function install() {
     if (!fw?.staged) return;
     const s = fw.staged;
-    if (!(await ui.confirm(`Run NeoPDU ${label(s.build)} on trial?`, {
-      detail: 'NeoPDU restarts into it: the web UI and API are away for about 15 seconds, and no outlet is switched. '
-        + 'Keep it within 10 minutes, or the version before comes back by itself.',
+    const system = !!s.kernel;
+    if (!(await ui.confirm(`Run NeoPDU ${label(s.build)} on trial${system ? ', with its kernel' : ''}?`, {
+      detail: system
+        ? 'The PDU restarts into its kernel, from RAM: the web UI and API are away for about a minute, and no outlet is switched. '
+          + 'Keep it within 10 minutes, or the PDU restarts into the version before by itself.'
+        : 'NeoPDU restarts into it: the web UI and API are away for about 15 seconds, and no outlet is switched. '
+          + 'Keep it within 10 minutes, or the version before comes back by itself.',
       confirm: 'Install and restart',
     }))) return;
     busy = true; problem = '';
@@ -104,7 +109,7 @@
       const before = fw;
       await api.installFirmware(!s.signed);
       warnings = [];
-      await awaitRestart(before);
+      await awaitRestart(before, system);
     } catch (x) {
       problem = x instanceof ApiError ? x.message : 'The PDU didn’t answer';
     } finally { busy = false; }
@@ -124,9 +129,12 @@
     if (!fw) return;
     const trial = fw.running_from === 'trial';
     const running = fw.running_from === 'update';
+    const system = !!fw.trial?.system;
     if (!(await ui.confirm(trial ? 'Undo this version now?' : 'Remove the update from the flash?', {
       detail: trial
-        ? `NeoPDU restarts into the version before (${label(fw.update?.build ?? fw.system_image)}). No outlet is switched.`
+        ? (system
+          ? 'The PDU restarts into the version before, its kernel too (about a minute). No outlet is switched.'
+          : `NeoPDU restarts into the version before (${label(fw.update?.build ?? fw.system_image)}). No outlet is switched.`)
         : `Back to the system image’s version, ${label(fw.system_image)}.` + (running ? ' NeoPDU restarts into it; no outlet is switched.' : ''),
       confirm: trial ? 'Undo' : 'Remove', danger: !trial,
     }))) return;
@@ -134,7 +142,7 @@
     try {
       const before = fw;
       const r = await api.revertFirmware();
-      if (r.restarting) await awaitRestart(before);
+      if (r.restarting) await awaitRestart(before, system);
       else { fw = r; ui.toast('Update removed'); sys.refresh(); }
     } catch (x) {
       problem = x instanceof ApiError ? x.message : 'The PDU didn’t answer';
@@ -145,7 +153,10 @@
 {#if waiting}
   <div class="card">
     <h2>Restarting…</h2>
-    <p class="lead">NeoPDU is restarting into another version. This page reloads when it answers (about 15 seconds). No outlet is switched.</p>
+    <p class="lead">
+      {waiting.system ? 'The PDU is restarting, into another kernel too.' : 'NeoPDU is restarting into another version.'}
+      This page reloads when it answers (about {waiting.system ? 'a minute' : '15 seconds'}). No outlet is switched.
+    </p>
   </div>
 {:else if loadError && !fw}
   <p class="error" role="alert">{loadError}</p>
@@ -154,14 +165,24 @@
   <div class="stack">
     {#if f.trial}
       <div class="card trialcard">
-        <h2>NeoPDU {label(f.trial.build)} is on trial</h2>
+        <h2>NeoPDU {label(f.trial.build)} is on trial{f.trial.system ? ', with its kernel' : ''}</h2>
         {#if f.phase === 'keeping'}
-          <p class="lead">Writing it to the flash… (about half a minute). Nothing restarts.</p>
-        {:else}
           <p class="lead">
-            Installed {time(f.trial.at)} by {f.trial.by}. It runs from RAM: keep it within <strong>{mmss(left ?? 0)}</strong> and it’s written
-            to the flash, to start from then on. Otherwise, or after a power cut, the version before comes back by itself, as it was.
+            {f.trial.system ? 'Writing its program, then its kernel, to the flash… (under a minute).' : 'Writing it to the flash… (about half a minute).'}
+            Nothing restarts.
           </p>
+        {:else}
+          {#if f.trial.system}
+            <p class="lead">
+              Installed {time(f.trial.at)} by {f.trial.by}. It runs from RAM, its kernel too: keep it within <strong>{mmss(left ?? 0)}</strong> and it’s
+              written to the flash, to start from then on. Otherwise, or after a power cut, the PDU restarts into the version before by itself, as it was.
+            </p>
+          {:else}
+            <p class="lead">
+              Installed {time(f.trial.at)} by {f.trial.by}. It runs from RAM: keep it within <strong>{mmss(left ?? 0)}</strong> and it’s written
+              to the flash, to start from then on. Otherwise, or after a power cut, the version before comes back by itself, as it was.
+            </p>
+          {/if}
           <div class="actions">
             <button class="primary" disabled={busy} onclick={keep}>Keep it</button>
             <button class="ghost" disabled={busy} onclick={revert}>Undo now</button>
@@ -192,7 +213,13 @@
             <span class="muted">none: the system image’s version starts</span>
           {/if}
         </dd>
-        {#if f.kernel}<dt>Kernel</dt><dd>Linux {f.kernel}</dd>{/if}
+        {#if f.kernel || f.kernel_build}
+          <dt>Kernel</dt>
+          <dd>
+            {f.kernel ? `Linux ${f.kernel}` : ''}{#if f.kernel_build}<span class="muted"> · built {f.kernel_build}</span>{/if}
+            {#if f.system_kernel && f.system_kernel !== f.kernel_build}<div class="muted">On the flash: built {f.system_kernel}</div>{/if}
+          </dd>
+        {/if}
         {#if f.free_kib !== null}<dt>Free on the flash</dt><dd>{(f.free_kib / 1024).toFixed(1)} MB</dd>{/if}
         <dt>Signing keys</dt>
         <dd>{#if f.trusted_keys.length}<span class="mono small-text">{f.trusted_keys.join(', ')}</span>{:else}<span class="muted">none built in: every update is unsigned here</span>{/if}</dd>
@@ -207,9 +234,9 @@
     <div class="card">
       <h2>Install an update</h2>
       <p class="lead">
-        A NeoPDU update file (<span class="mono">.npu</span>) carries pxd and the web UI. It runs on trial first, from RAM: you keep it once
-        you’ve seen it working, or the version before comes back by itself. Nothing is switched, and the settings stay as they are. The kernel
-        and the system image are updated over SSH.
+        A NeoPDU update file (<span class="mono">.npu</span>) carries pxd and the web UI, and a system update
+        (<span class="mono">…-system.npu</span>) the kernel too. It runs on trial first, from RAM: you keep it once you’ve seen it working,
+        or the version before comes back by itself. Nothing is switched, and the settings stay as they are.
       </p>
       {#if !f.possible}
         <p class="muted">Not here: this pxd doesn’t run from NeoPDU’s own flash.</p>
@@ -231,6 +258,8 @@
         <h2 style="margin-bottom:4px">NeoPDU {label(s.build)}</h2>
         <p class="muted sub">{built(s.build)} · {s.files} files, {(s.size / 1024 / 1024).toFixed(2)} MB · uploaded {time(s.uploaded)} by {s.by}</p>
         <dl class="kv">
+          <dt>Contents</dt>
+          <dd>{#if s.kernel}The kernel <span class="muted">(built {s.kernel})</span>, pxd and the web UI: a system update{:else}pxd and the web UI{/if}</dd>
           <dt>Signature</dt>
           <dd>{s.signed ? `signed by a trusted key (${s.signed})` : s.unknown_signer ? 'signed by a key this NeoPDU doesn’t trust' : 'not signed'}</dd>
         </dl>

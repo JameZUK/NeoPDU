@@ -154,7 +154,7 @@ fn parse_file(text: &str) -> Vec<Key> {
 }
 
 /// Write `data` to `path` by way of a temporary file, mode 0600 before it has any content.
-fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("tmp");

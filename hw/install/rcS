@@ -16,6 +16,20 @@ kmsg() { while IFS= read -r l; do echo "$1: $l" > /dev/kmsg; done; }
 
 say "=== $(uname -r) $(cat /etc/px-build) up; clock $(date -u '+%F %T') UTC"
 
+# A system update on trial (Settings > Firmware, rust/pxd/src/sysupdate.rs): pxd started this kernel by kexec,
+# with the update as its initrd (/update: pxd, www/, uImage and the trial's marks). From /tmp/pxd-update it runs
+# on trial as a program update does (pxd-run); kept, pxd writes it to the flash. On the tmpfs, so that clearing
+# it frees its RAM.
+if [ -d /update ]; then
+    rm -rf /tmp/pxd-update
+    if mv /update /tmp/pxd-update; then
+        say "a system update on trial: $(cat /tmp/pxd-update/build.json 2>/dev/null)"
+    else
+        rm -rf /update /tmp/pxd-update
+        say "a system update came with this kernel, but it couldn't be moved to /tmp: not started"
+    fi
+fi
+
 # /flash: mtd1 "root", JFFS2. Read-write only if it's our filesystem (PXD-ROOT): the same kernel run as a
 # RAM trial on a stock unit must not write the stock filesystem.
 mkdir -p /flash

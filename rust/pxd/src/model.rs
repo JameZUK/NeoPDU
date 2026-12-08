@@ -44,6 +44,10 @@ pub struct OutletState {
     pub last_change_by: Option<String>,
     /// "cycling", "sequenced" or "queued" while a switch is still to come.
     pub pending: Option<String>,
+    /// Identify: the outlet's LED blinks until this Unix time.
+    pub identify_until: Option<u64>,
+    /// The outlet's LED is blinking, as its board reads back (identify, or a current alarm as stock does).
+    pub blinking: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

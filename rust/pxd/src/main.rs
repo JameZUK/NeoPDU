@@ -75,12 +75,21 @@ fn main() {
     };
     let flag = |name: &str| args.iter().any(|a| a == name);
     if flag("--make-update") {
-        // On dev: an update file from a pxd built for the PDU and the web UI (tools/make-update.sh).
+        // On dev: an update file from a pxd built for the PDU and the web UI, and for a system update the
+        // kernel image and its build stamp (tools/make-update.sh).
         let need = |n: &str| arg(n).unwrap_or_else(|| die(&format!("{n} is needed")));
         let out = need("--out");
+        let (uimage, stamp) = (arg("--uimage"), arg("--kernel-build"));
+        if uimage.is_some() != stamp.is_some() {
+            die("--uimage and --kernel-build go together");
+        }
         let bytes = pxd::update::make_from_files(
             std::path::Path::new(&need("--pxd")),
             std::path::Path::new(&need("--www")),
+            uimage
+                .as_deref()
+                .zip(stamp.as_deref())
+                .map(|(i, s)| (std::path::Path::new(i), std::path::Path::new(s))),
             arg("--sign").as_deref().map(std::path::Path::new),
         )
         .unwrap_or_else(|e| die(&e));
@@ -89,7 +98,10 @@ fn main() {
         // A directory: the file is named after the build.
         let out = if std::path::Path::new(&out).is_dir() {
             std::path::Path::new(&out)
-                .join(pxd::update::file_name(&p.header.build))
+                .join(pxd::update::file_name(
+                    &p.header.build,
+                    p.header.kernel.is_some(),
+                ))
                 .to_string_lossy()
                 .into_owned()
         } else {
@@ -97,8 +109,13 @@ fn main() {
         };
         std::fs::write(&out, &bytes).unwrap_or_else(|e| die(&format!("{out}: {e}")));
         println!(
-            "{out}: NeoPDU {}, {} files, {} bytes, {}",
+            "{out}: NeoPDU {}{}, {} files, {} bytes, {}",
             pxd::update::label(&p.header.build),
+            p.header
+                .kernel
+                .as_deref()
+                .map(|k| format!(" with kernel {k}"))
+                .unwrap_or_default(),
             p.files.len(),
             bytes.len(),
             if p.signed.is_some() || p.unknown_signer {
@@ -423,6 +440,11 @@ fn main() {
         } else {
             pxd::ssh::Ssh::device(&data)
         },
+        console: if flag("--sim") {
+            pxd::console::Console::sim(&data)
+        } else {
+            pxd::console::Console::device(&data)
+        },
         reboot: Some(PathBuf::from("/sbin/px-reboot")).filter(|p| !flag("--sim") && p.exists()),
         updates: updates.clone(),
         tls,
@@ -536,6 +558,11 @@ fn main() {
             events.save(&shared.take_unsaved(), || shared.log_since(0));
             save_persist(&shared.persist().merged_over(&saved));
             save_history();
+            if pxd::sysupdate::loaded() {
+                // A system update: its kernel starts now (update.rs, install_system).
+                eprintln!("pxd: state, history and events saved: starting the kernel on trial");
+                pxd::sysupdate::start();
+            }
             eprintln!("pxd: stopped (state, history and events saved)");
             std::process::exit(0);
         }
@@ -581,6 +608,9 @@ fn main() {
         }
         if ticks.is_multiple_of(5) {
             save_history();
+            if alive.is_some() {
+                console_notes(&shared);
+            }
         }
         if v1_left && ticks.is_multiple_of(60) && updates.running_from() != pxd::update::From::Trial
         {
@@ -637,6 +667,26 @@ fn watchdog_notes(shared: &pxd::engine::Shared, p: &std::path::Path) {
         );
     }
     let _ = std::fs::remove_file(p);
+}
+
+/// What happened on the serial console (px-console's notes, "<unix time> <message>" a line): to the event log.
+fn console_notes(shared: &pxd::engine::Shared) {
+    // Moved aside first: a note px-console adds meanwhile goes to a new file, not lost.
+    let taken = format!("{}.taken", px_console::NOTES);
+    if std::fs::rename(px_console::NOTES, &taken).is_err() {
+        return;
+    }
+    let text = std::fs::read_to_string(&taken).unwrap_or_default();
+    let _ = std::fs::remove_file(&taken);
+    for l in text.lines() {
+        let msg = l.split_once(' ').map_or(l, |(_, m)| m);
+        shared.log(
+            "auth",
+            None,
+            format!("serial console: {msg}"),
+            Some("console".into()),
+        );
+    }
 }
 
 /// "<pid> <uptime>" for px-watchdog, replaced whole (a rename on tmpfs).

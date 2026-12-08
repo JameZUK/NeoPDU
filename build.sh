@@ -8,7 +8,9 @@
 #   neopdu-<version>-<commit>.uImage          the kernel image (/uImage on the PDU: px-boot, then Linux and its init)
 #   system/                                   pxd and the web interface, as the system image has them (/system)
 #   neopdu-installer-<version>-<commit>.bin   the installer, for the stock web interface's Update Firmware page
-#   updates/neopdu-<version>-<commit>.npu     an update for Settings > Firmware (pxd and the web interface)
+#   updates/neopdu-<version>-<commit>-system.npu   a system update for Settings > Firmware (the kernel, pxd and
+#                                             the web interface; NeoPDU 0.2.0 and later)
+#   updates/neopdu-<version>-<commit>.npu     a program update (pxd and the web interface; any NeoPDU)
 #
 # Needs Linux, with (Debian/Ubuntu names) build-essential bc bison flex cpio rsync unzip wget curl file perl
 # python3 git zlib1g-dev uuid-dev, rustup (https://rustup.rs, in ~/.cargo) and Node.js 20 or later with npm. About
@@ -150,10 +152,10 @@ step_rust() {
 }
 
 step_pxd() {
-    say "pxd, px-kexec and px-watchdog for the PDU"
+    say "pxd, px-kexec, px-watchdog and px-console for the PDU"
     # Cargo doesn't track the C library it links statically: a binary older than uClibc-ng's libc.a is relinked.
     libc=$B/out/host/arm-buildroot-linux-uclibcgnueabi/sysroot/usr/lib/libc.a
-    for p in pxd px-kexec px-watchdog; do
+    for p in pxd px-kexec px-watchdog px-console; do
         bin=rust/target/armv4-unknown-linux-uclibceabi/pdu/$p
         if [ -f "$bin" ] && [ "$libc" -nt "$bin" ]; then
             echo "$p: older than libc.a, relinking"
@@ -161,7 +163,7 @@ step_pxd() {
                 --target targets/armv4-unknown-linux-uclibceabi.json)
         fi
     done
-    (cd rust && ./xbuild.sh eabi -p pxd -p px-kexec -p px-watchdog)
+    (cd rust && ./xbuild.sh eabi -p pxd -p px-kexec -p px-watchdog -p px-console)
 }
 
 step_web() {
@@ -192,7 +194,8 @@ step_installer() {
 }
 
 step_update() {
-    say "an update file (pxd and the web interface)"
+    say "the update files: the system update (kernel, pxd and the web interface) and the program update"
+    tools/make-update.sh --no-build --system
     tools/make-update.sh --no-build
 }
 

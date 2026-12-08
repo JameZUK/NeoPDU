@@ -6,10 +6,11 @@
 //! Topics, with `base/node` = e.g. `pdu/pdu-desk`:
 //! - `base/node/status`: `online` / `offline` (retained, the will)
 //! - `base/node/outlet/<n>/state`: `{"state":"ON","power":15.1,"current":0.28,...}` (retained)
-//! - `base/node/outlet/<n>/set`: `ON`, `OFF` or `CYCLE` (only if switching is allowed)
+//! - `base/node/outlet/<n>/set`: `ON`, `OFF`, `CYCLE` or `IDENTIFY` (the LED blinks for 30 s; only if switching
+//!   is allowed)
 //! - `base/node/group/<id>/state`: `{"state":"ON","on":2,"members":[4,5],"power":...}` (retained;
 //!   `ON` if any member is on)
-//! - `base/node/group/<id>/set`: `ON`, `OFF` or `CYCLE` (only if MQTT may switch every member)
+//! - `base/node/group/<id>/set`: `ON`, `OFF`, `CYCLE` or `IDENTIFY` (only if MQTT may switch every member)
 //! - `base/node/inlet/state`
 //! - `base/node/controller/state`: `{"temperature":37.5,"alarm":"OFF","beeper":"OFF","alarms":[],
 //!   "silenced":false}` (retained; at once when an alarm or the beeper changes, the temperature every
@@ -297,7 +298,7 @@ pub fn discovery(
         ("pf", "Power factor", None, "power_factor", "measurement"),
     ];
     let mut out = Vec::new();
-    // A switch (or a read-only binary_sensor) and a Cycle button for one outlet or group.
+    // A switch (or a read-only binary_sensor), and Cycle and Identify buttons, for one outlet or group.
     let switchable = |out: &mut Vec<(String, String)>,
                       key: &str,
                       name: &str,
@@ -327,6 +328,16 @@ pub fn discovery(
             });
             out.push((
                 format!("{disc}/button/{node}/{key}_cycle/config"),
+                b.to_string(),
+            ));
+            let b = json!({
+                "name": format!("{name} Identify"), "unique_id": format!("{node}_{key}_identify"),
+                "command_topic": format!("{topic}/set"), "payload_press": "IDENTIFY",
+                "availability_topic": avail, "device": device, "device_class": "identify",
+                "entity_category": "diagnostic",
+            });
+            out.push((
+                format!("{disc}/button/{node}/{key}_identify/config"),
                 b.to_string(),
             ));
         } else {
@@ -643,6 +654,11 @@ pub fn command(
             by,
         }),
         "CYCLE" => Ok(Command::Cycle { outlets, by }),
+        "IDENTIFY" => Ok(Command::Identify {
+            outlets,
+            seconds: crate::engine::IDENTIFY_S,
+            by,
+        }),
         p => Err(format!("{what}: unknown command {p:?}")),
     }
 }
@@ -1173,6 +1189,10 @@ mod tests {
             Ok(Command::Cycle { .. })
         ));
         assert!(matches!(
+            command(&m, &g, "pdu/desk/group/rack-a/set", b"identify"),
+            Ok(Command::Identify { seconds: 30, ref outlets, .. }) if outlets == &[4, 5]
+        ));
+        assert!(matches!(
             command(&m, &g, "pdu/desk/group/rack-a/set", b"OFF"),
             Ok(Command::Switch { on: false, ref outlets, .. }) if outlets == &[4, 5]
         ));
@@ -1215,6 +1235,7 @@ mod tests {
         let find = |d: &[(String, String)], t: &str| d.iter().find(|x| x.0 == t).cloned();
         assert!(find(&d, "homeassistant/binary_sensor/desk/group_rack_a/config").is_some());
         assert!(find(&d, "homeassistant/button/desk/group_rack_a_cycle/config").is_none());
+        assert!(find(&d, "homeassistant/button/desk/outlet4_identify/config").is_none());
         assert!(find(&d, "homeassistant/sensor/desk/group_rack_a_power/config").is_some());
         m.allow_switching = true;
         let d = discovery(&m, &st, &g, "t");
@@ -1224,6 +1245,12 @@ mod tests {
         let b = find(&d, "homeassistant/button/desk/group_rack_a_cycle/config").unwrap();
         assert!(b.1.contains(r#""payload_press":"CYCLE""#));
         assert!(find(&d, "homeassistant/button/desk/outlet4_cycle/config").is_some());
+        let b = find(&d, "homeassistant/button/desk/outlet4_identify/config").unwrap();
+        assert!(
+            b.1.contains(r#""payload_press":"IDENTIFY""#)
+                && b.1.contains(r#""device_class":"identify""#)
+        );
+        assert!(find(&d, "homeassistant/button/desk/group_rack_a_identify/config").is_some());
         let v = group_json(&g[0], &st);
         assert_eq!(
             (v["state"].as_str(), v["on"].as_u64()),

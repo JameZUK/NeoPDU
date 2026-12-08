@@ -77,7 +77,7 @@ install)
     # The installed pxd system: hw/install/ built into the kernel; pxd and the UI go
     # to $out/system/, which tools/px_install_image.py puts on the root partition as /system (--system).
     # Use its own output directory: PX_KERNEL_OUT=$PX_BUILD/out-kernel-install (config first).
-    # Needs: rust/xbuild.sh eabi -p pxd -p px-kexec -p px-watchdog, web: npm run build. SSH keys and network
+    # Needs: rust/xbuild.sh eabi -p pxd -p px-kexec -p px-watchdog -p px-console, web: npm run build. SSH keys and network
     # settings: the options at the top.
     repo=$(cd "$here/../.." && pwd)
     case "$out" in *install*) ;; *) echo "set PX_KERNEL_OUT to an install output directory" >&2; exit 2 ;; esac
@@ -87,7 +87,7 @@ install)
     tgt=$repo/rust/target/armv4-unknown-linux-uclibceabi/pdu
     www=$repo/web/dist
     netconf=${PX_NETWORK_CONF:-$repo/hw/install/network.conf}
-    for f in "$tgt/pxd" "$tgt/px-kexec" "$tgt/px-watchdog" "$www/index.html"; do
+    for f in "$tgt/pxd" "$tgt/px-kexec" "$tgt/px-watchdog" "$tgt/px-console" "$www/index.html"; do
         [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
     done
     "${cross}strip" -o "$ird/busybox" "$build/out/target/bin/busybox"
@@ -112,6 +112,7 @@ install)
     done
     "${cross}strip" -o "$ird/px-kexec" "$tgt/px-kexec"
     "${cross}strip" -o "$ird/px-watchdog" "$tgt/px-watchdog"
+    "${cross}strip" -o "$ird/px-console" "$tgt/px-console"
     "${cross}strip" -o "$ird/dropbear" "$build/out/target/usr/sbin/dropbear"
     echo "$(date -u +%Y%m%dT%H%MZ) $(cd "$repo" && git rev-parse --short HEAD)$(cd "$repo" && git diff --quiet HEAD || echo +)" > "$ird/px-build"
     # SSH as set in the web UI; until then, on only in an image with keys built in (rcS, rust/pxd/src/ssh.rs).
@@ -140,6 +141,7 @@ install)
         echo "file /etc/shadow $repo/hw/initramfs/etc/shadow 0600 0 0"
         echo "file /bin/px-kexec $ird/px-kexec 0755 0 0"
         echo "file /sbin/px-watchdog $ird/px-watchdog 0755 0 0"
+        echo "file /sbin/px-console $ird/px-console 0755 0 0"
         echo "file /usr/sbin/dropbear $ird/dropbear 0755 0 0"
         echo "slink /usr/bin/dropbearkey ../sbin/dropbear 0777 0 0"
         echo "dir /etc/dropbear 0700 0 0"

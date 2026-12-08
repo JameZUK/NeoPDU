@@ -19,6 +19,7 @@ pub mod backup;
 pub mod beeper;
 pub mod bus;
 pub mod config;
+pub mod console;
 pub mod engine;
 pub mod eventlog;
 pub mod hardware;
@@ -38,6 +39,7 @@ pub mod serial;
 pub mod sim;
 pub mod ssh;
 pub mod stock;
+pub mod sysupdate;
 pub mod tls;
 pub mod update;
 

@@ -36,7 +36,7 @@
   const label: Record<BackupPart, [string, string]> = {
     settings: ['Settings', 'Outlets, groups, power-on order and delays, sensors, alarms, Home Assistant (MQTT), syslog and email'],
     network: ['Network settings', 'Address, hostname, DNS, NTP. Tried after the next restart and kept only if you confirm them. Off by default: two PDUs on one address would clash'],
-    ssh: ['SSH', 'Whether it’s on, and the keys that may log in'],
+    ssh: ['SSH and console', 'SSH: whether it’s on, and the keys that may log in; the serial console’s setting (its password with the passphrase)'],
     accounts: ['Accounts', 'Users with their passwords and two-step sign-in, and API tokens. Everyone is signed out, you too'],
     certificate: ['HTTPS certificate', 'The certificate and its key'],
     passwords: ['Passwords', 'For the MQTT broker and the email server'],

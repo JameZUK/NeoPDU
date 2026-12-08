@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["px-relay", "px-panel", "px-watchdog", "px-kexec", "pxd"]
-default-members = ["px-relay", "px-panel", "px-watchdog", "pxd"]
+members = ["px-relay", "px-panel", "px-watchdog", "px-console", "px-kexec", "pxd"]
+default-members = ["px-relay", "px-panel", "px-watchdog", "px-console", "pxd"]
 
 [workspace.package]
 edition = "2024"

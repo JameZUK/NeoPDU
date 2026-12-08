@@ -3,6 +3,7 @@
   import { err } from '../../lib/forms';
   import { duration } from '../../lib/format';
   import { ui } from '../../lib/ui.svelte';
+  import SerialConsole from './SerialConsole.svelte';
 
   let s = $state<Ssh | null>(null);
   let left = $state<number | null>(null);
@@ -151,6 +152,8 @@
         <div class="actions"><button class="primary" disabled={busy || !key.trim()}>Add key</button></div>
       </form>
     </div>
+
+    <SerialConsole />
   </div>
 {:else}
   <div class="card muted">Loading…</div>

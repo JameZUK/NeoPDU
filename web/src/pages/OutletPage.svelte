@@ -3,7 +3,7 @@
   import { live } from '../lib/live.svelte';
   import { session } from '../lib/session.svelte';
   import { ui } from '../lib/ui.svelte';
-  import { switchOutlet } from '../lib/actions';
+  import { identifyOutlet, IDENTIFY_S, switchOutlet } from '../lib/actions';
   import { amps, watts, volts, energy, pf, split, ago, clock, day } from '../lib/format';
   import { nav } from '../lib/router.svelte';
   import Chart from '../components/Chart.svelte';
@@ -87,12 +87,14 @@
           <span class="muted">Outlet {o.n}</span>
           <span class="pill" class:on={o.on && !o.pending} class:warn={!!o.pending}>{o.pending ?? (o.on ? 'On' : 'Off')}</span>
           {#if o.alarm !== 'none'}<span class="pill" class:warn={o.alarm === 'warning'} class:crit={o.alarm === 'critical'}>{o.alarm}</span>{/if}
+          {#if o.identify_until !== null}<span class="pill warn" title="Its LED is blinking">identify</span>{/if}
           {#if o.critical}<CriticalMark text />{/if}
           {#if o.last_change}<span class="muted small-text">switched {ago(o.last_change)}{o.last_change_by ? ` by ${o.last_change_by}` : ''}</span>{/if}
         </div>
       </div>
       {#if can}
         <div class="row" style="gap:8px">
+          <button class="ghost" title={o.identify_until !== null ? 'Stop blinking its LED' : `Blink its LED for ${IDENTIFY_S} s, to find it in the rack. Switches nothing.`} onclick={() => identifyOutlet(o)}>{o.identify_until !== null ? 'Stop identifying' : 'Identify'}</button>
           {#if o.on}
             <button disabled={!!o.pending} onclick={() => switchOutlet(o, 'cycle')}>Cycle</button>
             {#if !o.critical}<button class="danger" disabled={!!o.pending} onclick={() => switchOutlet(o, 'off')}>Turn off</button>{/if}
