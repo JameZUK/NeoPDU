@@ -20,6 +20,7 @@ pub mod beeper;
 pub mod bus;
 pub mod config;
 pub mod console;
+pub mod daily;
 pub mod engine;
 pub mod eventlog;
 pub mod hardware;
@@ -38,9 +39,12 @@ pub mod sensors;
 pub mod serial;
 pub mod sim;
 pub mod ssh;
+pub mod stats;
 pub mod stock;
 pub mod sysupdate;
 pub mod tls;
+pub mod tz;
+mod tz_table;
 pub mod update;
 
 /// A Unix time as UTC calendar parts: (year, month 1-12, day 1-31, hour, minute, second, weekday 0 =

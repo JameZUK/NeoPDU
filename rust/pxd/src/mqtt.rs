@@ -12,6 +12,13 @@
 //!   `ON` if any member is on)
 //! - `base/node/group/<id>/set`: `ON`, `OFF`, `CYCLE` or `IDENTIFY` (only if MQTT may switch every member)
 //! - `base/node/inlet/state`
+//! - `base/node/inlet/stats`, `base/node/outlet/<n>/stats`: statistics (`stats.rs`), `{"avg_24h":43.9,
+//!   "min_24h":13.1,"peak_24h":73.4,"energy_24h":1.054,"energy_7d":7.12,"change_24h":6.6,"change_7d":-0.7,
+//!   "trend":0.12,"month_kwh":30.24,"month_cost":7.56}`: watts and kWh over the last 24 hours and 7 days, the
+//!   change in % on the 24 hours and 7 days before, the daily average's trend (W a day) and a 30-day month at
+//!   the last week's rate (null where there isn't the history for it). Retained; every 5 minutes, when
+//!   changed. In Home Assistant the outlets' statistics are disabled until enabled (20 outlets would add 200
+//!   entities), the inlet's enabled; the cost only with a price and a currency set.
 //! - `base/node/controller/state`: `{"temperature":37.5,"alarm":"OFF","beeper":"OFF","alarms":[],
 //!   "silenced":false}` (retained; at once when an alarm or the beeper changes, the temperature every
 //!   interval)
@@ -35,6 +42,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const KEEPALIVE: u16 = 60;
+/// How often the statistics (`<base>/.../stats`) are worked out and published (when changed).
+const STATS_EVERY: Duration = Duration::from_secs(300);
 
 /// Encode an MQTT "remaining length".
 fn varint(mut n: usize, out: &mut Vec<u8>) {
@@ -271,11 +280,13 @@ fn may_switch_group(m: &MqttSettings, g: &Group) -> bool {
 
 /// Home Assistant discovery: (topic, retained JSON) for every entity. Each outlet and group is a
 /// switch (a binary_sensor if MQTT may not switch it) with a Cycle button, and meters as sensors.
+/// `money`: the currency, when a price per kWh is set too (the projected cost's entity).
 pub fn discovery(
     m: &MqttSettings,
     s: &State,
     groups: &[Group],
     firmware: &str,
+    money: Option<&str>,
 ) -> Vec<(String, String)> {
     let (node, base, disc) = (
         &m.node_id,
@@ -374,6 +385,20 @@ pub fn discovery(
                 c.to_string(),
             ));
         }
+        stats_discovery(
+            &mut out,
+            &Where {
+                disc,
+                node,
+                avail: &avail,
+                device: &device,
+            },
+            &format!("outlet{}", o.n),
+            &o.name,
+            &format!("{topic}/stats"),
+            false,
+            money,
+        );
     }
     for g in groups {
         let topic = format!("{base}/group/{}", g.id);
@@ -424,6 +449,20 @@ pub fn discovery(
             c.to_string(),
         ));
     }
+    stats_discovery(
+        &mut out,
+        &Where {
+            disc,
+            node,
+            avail: &avail,
+            device: &device,
+        },
+        "inlet",
+        "Inlet",
+        &format!("{base}/inlet/stats"),
+        true,
+        money,
+    );
     // The controller: its temperature, an alarm (a problem while any stands), and the beeper.
     let cst = format!("{base}/controller/state");
     out.push((
@@ -534,6 +573,144 @@ pub fn discovery(
 }
 
 /// The retained state topics published for `s` and `groups` under `base`.
+/// Where discovery entries go, and what each carries.
+struct Where<'a> {
+    disc: &'a str,
+    node: &'a str,
+    avail: &'a str,
+    device: &'a Value,
+}
+
+/// Home Assistant sensors for a series' statistics (`topic`: its `.../stats`), `key` "inlet" or "outlet<n>".
+#[allow(clippy::too_many_arguments)]
+fn stats_discovery(
+    out: &mut Vec<(String, String)>,
+    w: &Where,
+    key: &str,
+    name: &str,
+    topic: &str,
+    enabled: bool,
+    money: Option<&str>,
+) {
+    // field, label, unit, device class, state class, icon
+    type Row<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let mut rows: Vec<Row> = vec![
+        (
+            "avg_24h",
+            "Average power (24 h)",
+            "W",
+            Some("power"),
+            Some("measurement"),
+            None,
+        ),
+        (
+            "min_24h",
+            "Lowest power (24 h)",
+            "W",
+            Some("power"),
+            Some("measurement"),
+            None,
+        ),
+        (
+            "peak_24h",
+            "Peak power (24 h)",
+            "W",
+            Some("power"),
+            Some("measurement"),
+            None,
+        ),
+        (
+            "energy_24h",
+            "Energy (24 h)",
+            "kWh",
+            None,
+            Some("measurement"),
+            Some("mdi:lightning-bolt"),
+        ),
+        (
+            "energy_7d",
+            "Energy (7 days)",
+            "kWh",
+            None,
+            Some("measurement"),
+            Some("mdi:lightning-bolt"),
+        ),
+        (
+            "change_24h",
+            "Change on the 24 h before",
+            "%",
+            None,
+            Some("measurement"),
+            Some("mdi:trending-up"),
+        ),
+        (
+            "change_7d",
+            "Change on the 7 days before",
+            "%",
+            None,
+            Some("measurement"),
+            Some("mdi:trending-up"),
+        ),
+        (
+            "trend",
+            "Trend",
+            "W/d",
+            None,
+            Some("measurement"),
+            Some("mdi:chart-line"),
+        ),
+        (
+            "month_kwh",
+            "Projected energy (30 days)",
+            "kWh",
+            None,
+            Some("measurement"),
+            Some("mdi:calendar-month"),
+        ),
+    ];
+    if let Some(c) = money {
+        rows.push((
+            "month_cost",
+            "Projected cost (30 days)",
+            c,
+            Some("monetary"),
+            None,
+            None,
+        ));
+    }
+    let (disc, node) = (w.disc, w.node);
+    for (f, label, unit, dc, sc, icon) in rows {
+        let mut c = json!({
+            "name": format!("{name} {label}"), "unique_id": format!("{node}_{key}_stats_{f}"),
+            "state_topic": topic, "value_template": format!("{{{{ value_json.{f} }}}}"),
+            "unit_of_measurement": unit, "availability_topic": w.avail, "device": w.device,
+        });
+        if let Some(v) = dc {
+            c["device_class"] = json!(v);
+        }
+        if let Some(v) = sc {
+            c["state_class"] = json!(v);
+        }
+        if let Some(v) = icon {
+            c["icon"] = json!(v);
+        }
+        if !enabled {
+            c["enabled_by_default"] = json!(false);
+        }
+        out.push((
+            format!("{disc}/sensor/{node}/{key}_stats_{f}/config"),
+            c.to_string(),
+        ));
+    }
+}
+
 fn state_topics(base: &str, s: &State, groups: &[Group]) -> Vec<String> {
     let mut v: Vec<String> = s
         .outlets
@@ -547,6 +724,12 @@ fn state_topics(base: &str, s: &State, groups: &[Group]) -> Vec<String> {
     );
     v.push(format!("{base}/inlet/state"));
     v.push(format!("{base}/controller/state"));
+    v.push(format!("{base}/inlet/stats"));
+    v.extend(
+        s.outlets
+            .iter()
+            .map(|o| format!("{base}/outlet/{}/stats", o.n)),
+    );
     v.extend(
         s.sensors
             .iter()
@@ -569,6 +752,7 @@ pub fn retire(
     s: &State,
     groups: &[Group],
     firmware: &str,
+    money: Option<&str>,
 ) -> Vec<(String, String)> {
     let base = format!("{}/{}", old.base_topic, old.node_id);
     if !new.enabled || new.host.is_empty() {
@@ -582,12 +766,12 @@ pub fn retire(
     let keep: std::collections::HashSet<String> = if moved {
         Default::default()
     } else {
-        discovery(new, s, groups, firmware)
+        discovery(new, s, groups, firmware, money)
             .into_iter()
             .map(|(t, _)| t)
             .collect()
     };
-    let mut out: Vec<(String, String)> = discovery(old, s, groups, firmware)
+    let mut out: Vec<(String, String)> = discovery(old, s, groups, firmware, money)
         .into_iter()
         .filter(|(t, _)| !keep.contains(t))
         .map(|(t, _)| (t, String::new()))
@@ -799,6 +983,15 @@ fn session(
             .clone()
     };
     let mut groups = groups_now();
+    // The price and currency (the cost entity), and the price and timezone (the statistics).
+    let econ_now = || {
+        let c = shared.config.read().unwrap_or_else(|e| e.into_inner());
+        (c.price_per_kwh, c.currency.clone(), c.timezone.clone())
+    };
+    let money_of =
+        |e: &(Option<f64>, String, String)| (e.0.is_some() && !e.1.is_empty()).then(|| e.1.clone());
+    let mut econ = econ_now();
+    let mut money = money_of(&econ);
     // Outlet and group commands are listened for only while some switching is allowed; the beeper's
     // always (neither silence nor test can switch power).
     if m.allow_switching {
@@ -812,7 +1005,7 @@ fn session(
     };
     p.put(&format!("{base}/status"), "online")?;
     let snap = shared.snapshot();
-    let mut disc = discovery(m, &snap, &groups, firmware);
+    let mut disc = discovery(m, &snap, &groups, firmware, money.as_deref());
     let mut topics = state_topics(&base, &snap, &groups);
     // What discovery depends on besides the groups: outlet names, and which sensors there are and what.
     let shape = |s: &State| {
@@ -849,6 +1042,8 @@ fn session(
     // The controller's state without the temperature, as last published.
     let mut alarm_sent: Option<Value> = None;
     let mut retained_warned = false;
+    // Statistics: at connect, then every 5 minutes (sooner after a price or timezone change).
+    let mut stats_at: Option<Instant> = None;
     loop {
         if shared.mqtt_generation() != generation {
             let new = shared
@@ -857,7 +1052,14 @@ fn session(
                 .unwrap_or_else(|e| e.into_inner())
                 .mqtt
                 .clone();
-            for (t, d) in retire(m, &new, &shared.snapshot(), &groups, firmware) {
+            for (t, d) in retire(
+                m,
+                &new,
+                &shared.snapshot(),
+                &groups,
+                firmware,
+                money.as_deref(),
+            ) {
                 p.s.write_all(&publish_packet(&t, d.as_bytes(), true))?;
             }
             let _ = p.s.write_all(&[0xe0, 0]);
@@ -947,10 +1149,17 @@ fn session(
         // Groups, outlet names or sensors changed: new discovery, and the old entries and states removed.
         let g = groups_now();
         let snap = shared.snapshot();
-        if g != groups || (changed && shape(&snap) != shaped) {
+        let e = econ_now();
+        if e != econ {
+            econ = e;
+            stats_at = None;
+        }
+        let mo = money_of(&econ);
+        if g != groups || mo != money || (changed && shape(&snap) != shaped) {
             shaped = shape(&snap);
+            money = mo;
             let before: Vec<String> = disc.iter().map(|(t, _)| t.clone()).collect();
-            let new_disc = discovery(m, &snap, &g, firmware);
+            let new_disc = discovery(m, &snap, &g, firmware, money.as_deref());
             if new_disc != disc {
                 let now = state_topics(&base, &snap, &g);
                 for t in topics.iter().filter(|t| !now.contains(t)) {
@@ -1003,6 +1212,24 @@ fn session(
                 last_full = Instant::now();
             }
         }
+        if stats_at.is_none_or(|t| t.elapsed() >= STATS_EVERY) {
+            stats_at = Some(Instant::now());
+            let (now, tz) = (
+                crate::unix_now(),
+                crate::tz::zone(&econ.2).unwrap_or(crate::tz::Tz::UTC),
+            );
+            let series = std::iter::once((0, format!("{base}/inlet/stats"))).chain(
+                snap.outlets
+                    .iter()
+                    .map(|o| (usize::from(o.n), format!("{base}/outlet/{}/stats", o.n))),
+            );
+            for (which, topic) in series {
+                if let Some(pts) = crate::stats::gather(&shared.history, which, 24, now) {
+                    let s = crate::stats::of(&pts, 24, now, &tz, econ.0);
+                    p.put(&topic, &crate::stats::mqtt_json(&s).to_string())?;
+                }
+            }
+        }
         if last_ping.elapsed() >= Duration::from_secs(u64::from(KEEPALIVE / 2)) {
             p.s.write_all(&[0xc0, 0])?;
             last_ping = Instant::now();
@@ -1036,14 +1263,14 @@ mod tests {
             ..old.clone()
         };
         assert_eq!(
-            retire(&old, &off, &st, &[], "t"),
+            retire(&old, &off, &st, &[], "t", None),
             vec![("pdu/desk/status".to_string(), "offline".to_string())]
         );
         // Switching allowed for outlet 2 only: its binary_sensor goes, nothing else.
         let mut sw = old.clone();
         sw.allow_switching = true;
         sw.switch_outlets = Some(vec![2]);
-        let r = retire(&old, &sw, &st, &[], "t");
+        let r = retire(&old, &sw, &st, &[], "t", None);
         let removed: Vec<&str> = r
             .iter()
             .filter(|(_, p)| p.is_empty())
@@ -1061,12 +1288,13 @@ mod tests {
             name: "Rack A".into(),
             members: vec![4, 5],
         }];
-        let r = retire(&old, &renamed, &st, &groups, "t");
+        let r = retire(&old, &renamed, &st, &groups, "t", None);
         assert!(r.iter().all(|(_, p)| p.is_empty()));
         assert_eq!(
             r.len(),
-            // 8 outlets, a group, the inlet and the controller; the availability.
-            discovery(&old, &st, &groups, "t").len() + 8 + 1 + 2 + 1
+            // 8 outlets, a group, the inlet and the controller; the inlet's and outlets' statistics; the
+            // availability.
+            discovery(&old, &st, &groups, "t", None).len() + 8 + 1 + 2 + 9 + 1
         );
         assert!(r.iter().any(|(t, _)| t == "pdu/desk/group/rack-a/state"));
         assert!(r.iter().any(|(t, _)| t == "pdu/desk/controller/state"));
@@ -1231,14 +1459,14 @@ mod tests {
             node_id: "desk".into(),
             ..Default::default()
         };
-        let d = discovery(&m, &st, &g, "t");
+        let d = discovery(&m, &st, &g, "t", None);
         let find = |d: &[(String, String)], t: &str| d.iter().find(|x| x.0 == t).cloned();
         assert!(find(&d, "homeassistant/binary_sensor/desk/group_rack_a/config").is_some());
         assert!(find(&d, "homeassistant/button/desk/group_rack_a_cycle/config").is_none());
         assert!(find(&d, "homeassistant/button/desk/outlet4_identify/config").is_none());
         assert!(find(&d, "homeassistant/sensor/desk/group_rack_a_power/config").is_some());
         m.allow_switching = true;
-        let d = discovery(&m, &st, &g, "t");
+        let d = discovery(&m, &st, &g, "t", None);
         let sw = find(&d, "homeassistant/switch/desk/group_rack_a/config").unwrap();
         assert!(sw.1.contains(r#""command_topic":"pdu/desk/group/rack-a/set""#));
         assert!(sw.1.contains("outlets_on"));
@@ -1311,7 +1539,7 @@ mod tests {
             node_id: "desk".into(),
             ..Default::default()
         };
-        let d = discovery(&m, &st, &[], "t");
+        let d = discovery(&m, &st, &[], "t", None);
         let find = |t: &str| d.iter().find(|x| x.0 == t).map(|x| x.1.clone()).expect(t);
         let t = find("homeassistant/sensor/desk/sensor_28_0316a2795cff_temperature/config");
         assert!(
@@ -1353,7 +1581,7 @@ mod tests {
             host: "broker".into(),
             ..m.clone()
         };
-        let r = retire(&old, &renamed, &st, &[], "t");
+        let r = retire(&old, &renamed, &st, &[], "t", None);
         assert!(r.iter().any(
             |(t, p)| t == "pdu/desk/sensor/28-0316a2795cff-temperature/state" && p.is_empty()
         ));
@@ -1378,7 +1606,7 @@ mod tests {
             ..Default::default()
         };
         // Offered whether or not MQTT may switch outlets.
-        let d = discovery(&m, &st, &[], "t");
+        let d = discovery(&m, &st, &[], "t", None);
         let find = |t: &str| d.iter().find(|x| x.0 == t).map(|x| x.1.clone());
         let t = find("homeassistant/sensor/desk/controller_temperature/config").unwrap();
         assert!(t.contains(r#""unit_of_measurement":"°C""#));
@@ -1415,5 +1643,67 @@ mod tests {
             Some(Err(_))
         ));
         assert_eq!(beeper_command(&m, "pdu/desk/outlet/3/set", b"ON"), None);
+    }
+
+    #[test]
+    fn statistics_in_home_assistant() {
+        let (_, shared) = crate::engine::Engine::new(
+            Box::new(crate::sim::SimBus::desk()),
+            px_relay::topo::Model::Px8x1,
+            crate::config::Config::for_outlets("8x1", 8),
+            crate::engine::Persist::default(),
+        );
+        let st = shared.snapshot();
+        let m = MqttSettings {
+            node_id: "desk".into(),
+            ..Default::default()
+        };
+        let d = discovery(&m, &st, &[], "t", None);
+        let find = |d: &[(String, String)], t: &str| {
+            d.iter()
+                .find(|x| x.0 == t)
+                .map(|x| serde_json::from_str::<Value>(&x.1).unwrap())
+        };
+        let avg = find(&d, "homeassistant/sensor/desk/inlet_stats_avg_24h/config").unwrap();
+        assert_eq!(avg["name"], "Inlet Average power (24 h)");
+        assert_eq!(avg["state_topic"], "pdu/desk/inlet/stats");
+        assert_eq!(avg["value_template"], "{{ value_json.avg_24h }}");
+        assert_eq!(avg["device_class"], "power");
+        assert!(
+            avg.get("enabled_by_default").is_none(),
+            "the inlet's are on"
+        );
+        let e = find(
+            &d,
+            "homeassistant/sensor/desk/outlet3_stats_energy_7d/config",
+        )
+        .unwrap();
+        assert_eq!(e["state_topic"], "pdu/desk/outlet/3/stats");
+        assert_eq!(e["enabled_by_default"], false, "the outlets' are off");
+        assert!(e.get("device_class").is_none() && e["state_class"] == "measurement");
+        assert_eq!(e["unit_of_measurement"], "kWh");
+        // 9 for each of the inlet and 8 outlets; the cost only with a price and a currency.
+        let stats = |d: &[(String, String)]| d.iter().filter(|x| x.0.contains("_stats_")).count();
+        assert_eq!(stats(&d), 9 * 9);
+        assert!(
+            find(
+                &d,
+                "homeassistant/sensor/desk/inlet_stats_month_cost/config"
+            )
+            .is_none()
+        );
+        let d = discovery(&m, &st, &[], "t", Some("GBP"));
+        assert_eq!(stats(&d), 10 * 9);
+        let c = find(
+            &d,
+            "homeassistant/sensor/desk/inlet_stats_month_cost/config",
+        )
+        .unwrap();
+        assert_eq!(c["device_class"], "monetary");
+        assert_eq!(c["unit_of_measurement"], "GBP");
+        assert!(c.get("state_class").is_none());
+        let topics = state_topics("pdu/desk", &st, &[]);
+        assert!(topics.contains(&"pdu/desk/inlet/stats".into()));
+        assert!(topics.contains(&"pdu/desk/outlet/8/stats".into()));
     }
 }

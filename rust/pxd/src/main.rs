@@ -34,24 +34,77 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
         .unwrap_or_else(|e| die(&format!("thread {name}: {e}")));
 }
 
+/// Development only: the simulator's 1-Wire sensors, one of each kind, or with `--sim-sensors rack` a
+/// typical rack's (a temperature and humidity probe, two door contacts).
+fn sim_sensors(kit: Option<&str>) -> pxd::onewire::sim::Desk {
+    match kit {
+        Some("rack") => pxd::onewire::sim::Desk::with(pxd::onewire::sim::rack()),
+        None | Some("all") => pxd::onewire::sim::Desk::default(),
+        Some(o) => die(&format!("--sim-sensors {o}: rack or all")),
+    }
+}
+
+/// Slots over a ring file (`history.ring`, `daily.ring`): each written at its offset, then synced.
+fn write_slots(path: &std::path::Path, slots: &[(u64, Vec<u8>)]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    for (at, s) in slots {
+        f.write_all_at(s, *at)?;
+    }
+    f.sync_data()
+}
+
+/// Development only (`--sim`, without a daily.ring): made-up daily totals for the 335 days before the 30
+/// days of history, with the same daily rhythm and a seasonal swing (more in winter), for the year view.
+fn backfill_sim_daily(h: &mut pxd::history::History, tz: &pxd::tz::Tz, now: u64) {
+    use pxd::daily::{Slot, Total};
+    let base = [13.0f32, 5.0, 24.0];
+    let series = h.quarter.len();
+    let today = tz.day(now as i64);
+    for day in today - 365..today - 30 {
+        let (start, end) = (tz.day_start(day), tz.day_start(day + 1));
+        let hours = (end - start) as f32 / 3600.0;
+        let season = 1.0 + 0.15 * ((day as f32 - 15.0) / 365.25 * std::f32::consts::TAU).cos();
+        let f = season * (1.0 + 0.06 * (day as f32 * 1.7).sin());
+        let mut totals = vec![Total::default(); series];
+        for (i, b) in base.iter().enumerate().take(series.saturating_sub(1)) {
+            totals[i + 1] = Total {
+                wh: b * f * hours,
+                quarters: (hours * 4.0) as u16,
+                peak_w: (b * f * 1.7).round() as u16,
+            };
+        }
+        let inlet = Total {
+            wh: totals.iter().map(|t| t.wh).sum(),
+            quarters: (hours * 4.0) as u16,
+            peak_w: totals.iter().map(|t| t.peak_w).sum(),
+        };
+        totals[0] = inlet;
+        h.daily.put(
+            day,
+            Slot {
+                midnight: start as u32,
+                totals,
+            },
+        );
+    }
+}
+
 /// Development only (`--sim`): 30 days of made-up history with a daily rhythm, so the UI's charts
 /// have something to show.
 fn backfill_sim_history(shared: &pxd::engine::Shared) {
     let mut s = shared.snapshot();
     let now = pxd::unix_now();
-    let base = [(13.0, 0.28), (5.0, 0.15), (24.0, 0.16)];
+    // Power, current, and how much an outlet follows the day-to-day swing.
+    let base = [(13.0, 0.28, 0.3), (5.0, 0.15, 0.2), (24.0, 0.16, 1.0)];
     let mut h = shared.history.lock().unwrap_or_else(|e| e.into_inner());
     let mut t = now - 30 * 86400;
     while t < now - 60 {
-        let hour = (t % 86400) as f64 / 3600.0;
-        let k = if (8.0..23.0).contains(&hour) {
-            1.0 + 0.6 * ((hour - 8.0) / 15.0 * std::f64::consts::PI).sin()
-        } else {
-            0.35
-        } * (1.0 + 0.08 * (t as f64 / 600.0).sin());
+        let ago = (now - t) as f64 / 86400.0;
         let mut total = (0.0, 0.0);
         for (i, o) in s.outlets.iter_mut().enumerate() {
-            let (p, a) = base.get(i).copied().unwrap_or((0.0, 0.0));
+            let (p, a, w) = base.get(i).copied().unwrap_or((0.0, 0.0, 0.0));
+            let k = pxd::sim::rhythm(t, w, ago);
             o.power_w = p * k;
             o.current_a = a * k;
             total.0 += o.power_w;
@@ -153,7 +206,10 @@ fn main() {
         } else {
             pxd::about::About::device()
         };
-        println!(
+        // A reader that stops early (`| head`) closes the pipe: that's not worth a panic.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stdout(),
             "{}",
             serde_json::to_string_pretty(&a.json()).unwrap_or_default()
         );
@@ -172,8 +228,9 @@ fn main() {
     if flag("--sensors") {
         // Two passes 1 s apart (a temperature probe's first conversion is read on the second), with stock's
         // defaults for every sensor: what's on the bus and what it reads, beside a running pxd.
+        let kit = arg("--sim-sensors");
         let mut w: Box<dyn pxd::onewire::Wire> = if flag("--sim") {
-            Box::new(pxd::onewire::sim::Desk::default())
+            Box::new(sim_sensors(kit.as_deref()))
         } else {
             Box::new(pxd::onewire::SysfsWire::default())
         };
@@ -255,7 +312,11 @@ fn main() {
         .unwrap_or_default();
     let bus: Box<dyn Bus> = if flag("--sim") {
         match hw.model {
-            Some(Model::Px8x1) | None => Box::new(pxd::sim::SimBus::desk()),
+            Some(Model::Px8x1) | None => {
+                let b = pxd::sim::SimBus::desk();
+                b.0.lock().unwrap_or_else(|e| e.into_inner()).rhythm = true;
+                Box::new(b)
+            }
             Some(m) => Box::new(pxd::sim::SimBus::new(m, &[], &[])),
         }
     } else {
@@ -285,7 +346,11 @@ fn main() {
     let ring_path = data.join("history.ring");
     let v1_path = data.join("history.bin");
     let legacy_history = data.join("history.json");
+    // A year of daily totals (`daily.rs`): read, filled in from the 15-minute history, written a slot a day.
+    let daily_path = data.join("daily.ring");
+    let tz_now = || shared.config.read().unwrap_or_else(|e| e.into_inner()).tz();
     {
+        let (tz, now) = (tz_now(), pxd::unix_now());
         let mut h = shared.history.lock().unwrap_or_else(|e| e.into_inner());
         let ring = std::fs::read(&ring_path).ok();
         let v1 = std::fs::read(&v1_path).ok();
@@ -308,6 +373,22 @@ fn main() {
                 let _ = std::fs::remove_file(&legacy_history);
             }
         }
+        if outlet_data {
+            let read = std::fs::read(&daily_path).is_ok_and(|d| h.daily.restore(&d));
+            if !read && flag("--sim") {
+                backfill_sim_daily(&mut h, &tz, now);
+            }
+            h.close_days(&tz, now);
+            let slots = h.daily.take_pending();
+            let written = if read {
+                write_slots(&daily_path, &slots)
+            } else {
+                write_atomic(&daily_path, &h.daily.to_file()).map_err(std::io::Error::other)
+            };
+            if let Err(e) = written {
+                eprintln!("pxd: {}: {e}", daily_path.display());
+            }
+        }
     }
     let mut v1_left = outlet_data && v1_path.exists();
     spawn("bus", move || engine.run());
@@ -326,9 +407,10 @@ fn main() {
     {
         // External 1-Wire sensors; the simulator has one of each kind stock supports.
         let (shared, sim, path) = (shared.clone(), flag("--sim"), cfg_path.clone());
+        let kit = arg("--sim-sensors");
         spawn("sensors", move || {
             let wire: Box<dyn pxd::onewire::Wire> = if sim {
-                Box::new(pxd::onewire::sim::Desk::default())
+                Box::new(sim_sensors(kit.as_deref()))
             } else {
                 Box::new(pxd::onewire::SysfsWire::default())
             };
@@ -511,6 +593,30 @@ fn main() {
     let save_history = || {
         if !outlet_data {
             return;
+        }
+        // A local day that ended: its totals, one slot, over daily.ring (made again if it's gone).
+        let (tz, now) = (tz_now(), pxd::unix_now());
+        let days = {
+            let mut h = shared.history.lock().unwrap_or_else(|e| e.into_inner());
+            h.close_days(&tz, now);
+            h.daily.take_pending()
+        };
+        if !days.is_empty() {
+            match write_slots(&daily_path, &days) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let all = shared
+                        .history
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .daily
+                        .to_file();
+                    if let Err(e) = write_atomic(&daily_path, &all) {
+                        eprintln!("pxd: {e}");
+                    }
+                }
+                Err(e) => eprintln!("pxd: {}: {e}", daily_path.display()),
+            }
         }
         let slots = shared
             .history

@@ -92,6 +92,10 @@ fn req(s: &Srv, method: &str, path: &str, headers: &[&str], body: &str) -> (u16,
     req_bytes(s, method, path, headers, body.as_bytes())
 }
 
+/// One test with firmware uploads at a time: pxd takes one large body at a time for the whole process
+/// (`http.rs`, `LargeBody`), and these tests share it, so one's upload could be refused for the other's.
+static UPLOADS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn req_bytes(
     s: &Srv,
     method: &str,
@@ -566,6 +570,136 @@ fn api_end_to_end() {
         st == 200 && v["res_s"] == 900 && v["outlets"].as_array().unwrap().len() == 8,
         "{b}"
     );
+    // Other resolutions: per minute for up to a day, hourly for up to 30 days.
+    let get = |path: &str| {
+        let (st, _, b) = req(&s, "GET", path, &[&bob], "");
+        (
+            st,
+            serde_json::from_str::<serde_json::Value>(&b).unwrap_or_default(),
+        )
+    };
+    let (st, v) = get("/api/v1/history/outlets?res=1m&hours=1");
+    assert!(
+        st == 200 && v["res_s"] == 60 && v["outlets"][0].as_array().is_some_and(|p| !p.is_empty())
+    );
+    assert_eq!(get("/api/v1/history/outlets?res=1m&hours=25").0, 400);
+    assert_eq!(get("/api/v1/history/outlets?res=2m").0, 400);
+    let (st, v) = get("/api/v1/history/outlets?res=1h&hours=720");
+    assert!(st == 200 && v["res_s"] == 3600);
+    let (st, v) = get("/api/v1/history/inlet?res=1h");
+    assert!(st == 200 && v["res_s"] == 3600 && v["points"].as_array().is_some());
+    assert_eq!(get("/api/v1/history/inlet?hours=0").0, 400);
+
+    // Statistics, for anyone signed in; costs and local days once a price and a timezone are set.
+    let (st, v) = get("/api/v1/stats");
+    assert!(
+        st == 200 && v["hours"] == 24 && v["timezone"] == "UTC" && v["price"].is_null(),
+        "{v}"
+    );
+    // Seconds of history in a day: an average, a coverage that rounds to 0.
+    assert!(
+        v["inlet"]["range"]["avg_w"].is_number() && v["inlet"]["range"]["coverage"].is_number(),
+        "{v}"
+    );
+    assert!(
+        v["inlet"]["trend"]["days"]
+            .as_array()
+            .is_some_and(|d| d.len() == 1),
+        "today only: {v}"
+    );
+    assert!(
+        v["inlet"]["compare"]["day"]["change"].is_null(),
+        "no day before: {v}"
+    );
+    assert_eq!(v["outlets"].as_array().map(Vec::len), Some(8));
+    assert!(
+        v["outlets"][0]["range"].get("share").is_some()
+            && v["outlets"][0]["trend"].get("days").is_none()
+    );
+    assert!(
+        v["inlet"]["trend"]["year_kwh"].is_number()
+            && v["inlet"]["trend"]["year_days"] == 1
+            && v["inlet"]["trend"]["year_cost"].is_null()
+            && v["outlets"][0]["trend"]["year_kwh"].is_number(),
+        "{v}"
+    );
+    assert_eq!(get("/api/v1/stats?hours=0").0, 400);
+    assert_eq!(get("/api/v1/stats?hours=721").0, 400);
+    // The daily totals: today so far, for the inlet and each outlet.
+    let (st, v) = get("/api/v1/history/daily");
+    assert!(
+        st == 200 && v["timezone"] == "UTC" && v["res"] == "day",
+        "{v}"
+    );
+    let today = v["inlet"][0].as_array().cloned().unwrap_or_default();
+    assert!(
+        v["inlet"].as_array().is_some_and(|d| d.len() == 1)
+            && today.len() == 5
+            && today[1].is_number()
+            && today[4].is_number(),
+        "{v}"
+    );
+    assert_eq!(v["outlets"].as_array().map(Vec::len), Some(8));
+    assert_eq!(get("/api/v1/history/daily?days=1").0, 200);
+    assert_eq!(get("/api/v1/history/daily?days=0").0, 400);
+    assert_eq!(get("/api/v1/history/daily?days=367").0, 400);
+    let (st, v) = get("/api/v1/outlets/3/stats?hours=168");
+    assert!(
+        st == 200 && v["n"] == 3 && v["trend"]["days"].is_array() && v["range"].is_object(),
+        "{v}"
+    );
+    assert_eq!(get("/api/v1/outlets/99/stats").0, 404);
+    let (st, v) = get("/api/v1/settings/timezones");
+    let zones: Vec<&str> = v["timezones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|z| z.as_str())
+        .collect();
+    assert!(
+        st == 200
+            && zones.contains(&"Europe/London")
+            && zones.contains(&"UTC")
+            && zones.len() > 400
+    );
+    let patch = |body: &str| req(&s, "PATCH", "/api/v1/settings", &[&ck, "X-PXD: 1"], body);
+    for bad in [
+        r#"{"timezone":"Mars/Olympus_Mons"}"#,
+        r#"{"price_per_kwh":0}"#,
+        r#"{"price_per_kwh":101}"#,
+        r#"{"currency":"GB"}"#,
+    ] {
+        assert_eq!(patch(bad).0, 400, "{bad}");
+    }
+    assert_eq!(
+        req(
+            &s,
+            "PATCH",
+            "/api/v1/settings",
+            &[&bob, "X-PXD: 1"],
+            r#"{"timezone":"UTC"}"#
+        )
+        .0,
+        403
+    );
+    let (st, _, b) = patch(r#"{"price_per_kwh":0.25,"currency":"gbp","timezone":"Europe/London"}"#);
+    let c: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert!(
+        st == 200 && c["currency"] == "GBP" && c["timezone"] == "Europe/London",
+        "{b}"
+    );
+    let (_, v) = get("/api/v1/stats");
+    assert!(
+        v["price"]["per_kwh"] == 0.25
+            && v["price"]["currency"] == "GBP"
+            && v["timezone"] == "Europe/London"
+    );
+    assert!(v["inlet"]["range"]["cost"].is_number(), "{v}");
+    // null clears the price (the currency stays); costs go with it.
+    let (st, _, b) = patch(r#"{"price_per_kwh":null}"#);
+    let c: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert!(st == 200 && c["price_per_kwh"].is_null() && c["currency"] == "GBP");
+    assert!(get("/api/v1/stats").1["inlet"]["range"]["cost"].is_null());
 
     // Network settings: admin only, validated, saved for the next restart, then tried and kept.
     let net = r#"{"hostname":"renamed","dhcp":false,"address":"192.0.2.50/24","gateway":"192.0.2.1","dns":["192.0.2.1"],"ntp":[]}"#;
@@ -1667,6 +1801,7 @@ fn fake_pxd(commit: &str) -> Vec<u8> {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn firmware_update_on_trial() {
+    let _one = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
     let s = start();
     let (_, head, _) = req(
         &s,
@@ -1853,6 +1988,7 @@ fn firmware_update_on_trial() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn system_update_on_trial() {
+    let _one = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
     use pxd::sysupdate::{COMPATIBLE, fake};
     let s = start();
     let (_, head, _) = req(

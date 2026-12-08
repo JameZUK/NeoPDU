@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/dashboard.png" alt="The NeoPDU dashboard: live power, a 24-hour chart, outlet groups and sensors" width="820">
+  <img src="docs/images/dashboard.png" alt="The NeoPDU dashboard: live power, a 24-hour chart with each outlet's share stacked, statistics and the outlets" width="820">
 </p>
 
 ## Why
@@ -32,7 +32,8 @@ keeps what the hardware is good at: switching, per-outlet metering, sensors and 
 
 ## What you get
 
-- **A web interface that's pleasant to use.** Live readings, 30 days of history for every outlet, light and dark
+- **A web interface that's pleasant to use.** Live readings, 30 days of history for every outlet, with each
+  outlet's share stacked in the PDU's chart, averages, daily totals, the trend and what a month costs. Light and dark
   themes, and it works on a phone.
 - **Home Assistant, out of the box.** Each outlet shows up as a switch with power, current and energy sensors (MQTT
   discovery), and the energy dashboard just works.

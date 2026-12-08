@@ -849,8 +849,15 @@ pub mod sim {
 
     impl Default for Desk {
         fn default() -> Self {
+            Desk::with(desk())
+        }
+    }
+
+    impl Desk {
+        /// The simulator with these sensors (`desk()`: one of each kind; `rack()`: a typical rack's).
+        pub fn with(chips: Vec<SimChip>) -> Self {
             Desk {
-                w: SimWire::new(desk()),
+                w: SimWire::new(chips),
                 start: Instant::now(),
             }
         }
@@ -916,6 +923,19 @@ pub mod sim {
                 },
             ),
         ]
+    }
+
+    /// A typical rack's sensors (`pxd --sim --sim-sensors rack`, for screenshots): a temperature and
+    /// humidity probe and a two-channel contact (the front and rear doors).
+    pub fn rack() -> Vec<SimChip> {
+        desk()
+            .into_iter()
+            .filter(|c| match &c.model {
+                Model::Ds2438 { page3, .. } => &page3[..3] == b"AEI",
+                Model::Ds2406 { .. } => true,
+                Model::Ds18 { .. } => false,
+            })
+            .collect()
     }
 
     /// Move the simulator's sensors to their values at `t` seconds: slow drifts, and the contact on

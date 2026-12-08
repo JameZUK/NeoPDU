@@ -695,11 +695,35 @@ fn read_stamp(p: &Path) -> Option<String> {
     Some(s.trim().to_string()).filter(|s| stamp_ok(s))
 }
 
+/// A staged system update's program: a gzipped cpio archive of `update/` and `update/pxd`, the initrd's first
+/// part. Its 3.2 MB are 1.65 MB so, in `/tmp` while it waits and in the initrd kexec copies.
+const PXD_HEAD: &str = "pxd.cpio.gz";
+
+fn write_pxd_head(dir: &Path, pxd: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let p = dir.join(PXD_HEAD);
+    let err = |e: std::io::Error| format!("{}: {e}", p.display());
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let f = std::io::BufWriter::new(std::fs::File::create(&p).map_err(err)?);
+    let gz = flate2::write::GzEncoder::new(f, flate2::Compression::new(6));
+    let mut c = crate::sysupdate::Cpio::new(gz);
+    c.dir("update").map_err(err)?;
+    c.file("update/pxd", 0o755, pxd).map_err(err)?;
+    let (gz, _) = c.finish().map_err(err)?;
+    gz.finish().map_err(err)?.flush().map_err(err)
+}
+
 /// The initrd that takes a system update to its kernel: `update/` with the staged files (each removed from
-/// `dir` once it's in: RAM is short) and the trial's marks. Returns it, and where the kernel image is in it.
+/// `dir` once it's in: RAM is short) and the trial's marks. The program comes first, gzipped
+/// ([`PXD_HEAD`]); the rest follows as a plain archive from a 4-byte boundary (the kernel unpacks one after
+/// the other, skipping the zeros between: init/initramfs.c). Returns it, and where the kernel image is in it.
 fn initrd(dir: &Path, mark: &Mark) -> Result<(Vec<u8>, Range<usize>), String> {
     use crate::sysupdate::Cpio;
-    let mut files = tree(dir);
+    use std::io::Read;
+    let mut files: Vec<(String, u64)> = tree(dir)
+        .into_iter()
+        .filter(|(p, _)| p != PXD_HEAD)
+        .collect();
     files.sort();
     let mut dirs = std::collections::BTreeSet::new();
     for (rel, _) in &files {
@@ -709,11 +733,24 @@ fn initrd(dir: &Path, mark: &Mark) -> Result<(Vec<u8>, Range<usize>), String> {
             p = d.parent();
         }
     }
+    let head_path = dir.join(PXD_HEAD);
+    let head = std::fs::metadata(&head_path).map_or(0, |m| m.len());
     let total: u64 =
-        files.iter().map(|(_, n)| n + 512).sum::<u64>() + 512 * (dirs.len() as u64 + 8);
-    let mut c = Cpio::new(Vec::with_capacity(usize::try_from(total).unwrap_or(0)));
+        head + 4 + files.iter().map(|(_, n)| n + 512).sum::<u64>() + 512 * (dirs.len() as u64 + 8);
+    let mut v = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
     let io = |e: std::io::Error| format!("the initrd: {e}");
-    c.dir("update").map_err(io)?;
+    if head > 0 {
+        std::fs::File::open(&head_path)
+            .and_then(|mut f| f.read_to_end(&mut v))
+            .map_err(io)?;
+        let _ = std::fs::remove_file(&head_path);
+        v.resize(v.len().next_multiple_of(4), 0);
+    }
+    let base = v.len();
+    let mut c = Cpio::new(v);
+    if head == 0 {
+        c.dir("update").map_err(io)?;
+    }
     for d in &dirs {
         c.dir(&format!("update/{d}")).map_err(io)?;
     }
@@ -728,7 +765,7 @@ fn initrd(dir: &Path, mark: &Mark) -> Result<(Vec<u8>, Range<usize>), String> {
         drop(f);
         let _ = std::fs::remove_file(&p);
         if rel == "uImage" {
-            kernel = Some(at..at + *size as usize);
+            kernel = Some(base + at..base + at + *size as usize);
         }
     }
     let json = serde_json::to_vec(mark).unwrap_or_default();
@@ -1241,7 +1278,13 @@ impl Updates {
         remove(&dir);
         for (path, r) in &parsed.files {
             let mode = if path == "pxd" { 0o755 } else { 0o644 };
-            if let Err(e) = write_file(&dir.join(path), &bytes[r.clone()], mode) {
+            // A system update's program waits as the first, gzipped part of its initrd (`initrd`).
+            let w = if kernel.is_some() && path == "pxd" && !self.sim {
+                write_pxd_head(&dir, &bytes[r.clone()])
+            } else {
+                write_file(&dir.join(path), &bytes[r.clone()], mode)
+            };
+            if let Err(e) = w {
                 remove(&dir);
                 return Err(format!("not enough room in RAM to unpack it ({e})"));
             }
@@ -1313,7 +1356,7 @@ impl Updates {
                 if free < need {
                     return Err(format!(
                         "not enough free RAM to start it: it needs about {} MB, and {} MB is free. \
-                         Restart NeoPDU (Settings › Network and restart) and upload it again",
+                         Restart NeoPDU (About › Restart…) and upload it again",
                         need.div_ceil(1024),
                         free / 1024
                     ));
@@ -2036,6 +2079,98 @@ mod tests {
                 "update/pxd",
                 "update/uImage",
                 "update/www/assets/a.js.gz",
+                "update/www/index.html",
+                "update/build.json",
+                "update/since",
+                "update/new",
+                "update/system"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A newc cpio archive's entries up to its trailer: (name, data), and where the trailer ends.
+    fn cpio_entries(a: &[u8]) -> (Vec<(String, Vec<u8>)>, usize) {
+        let (mut o, mut out) = (0, Vec::new());
+        loop {
+            assert_eq!(&a[o..o + 6], b"070701", "an entry at {o}");
+            let field = |i: usize| {
+                usize::from_str_radix(
+                    std::str::from_utf8(&a[o + 6 + i * 8..o + 14 + i * 8]).unwrap(),
+                    16,
+                )
+                .unwrap()
+            };
+            let (size, namesize) = (field(6), field(11));
+            let name = String::from_utf8(a[o + 110..o + 109 + namesize].to_vec()).unwrap();
+            let data = (o + 110 + namesize).div_ceil(4) * 4;
+            o = (data + size).div_ceil(4) * 4;
+            if name == "TRAILER!!!" {
+                return (out, o);
+            }
+            out.push((name, a[data..data + size].to_vec()));
+        }
+    }
+
+    #[test]
+    fn a_staged_system_updates_program_goes_first_gzipped() {
+        use std::io::Read;
+        let d = std::env::temp_dir().join(format!("pxd-initrd-gz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // A program that compresses, as pxd does (to about half).
+        let mut pxd = b"\x7fELF".to_vec();
+        for i in 0..60_000u32 {
+            pxd.extend_from_slice(&(i % 251).to_le_bytes());
+        }
+        write_pxd_head(&d, &pxd).unwrap();
+        let head = std::fs::metadata(d.join(PXD_HEAD)).unwrap().len() as usize;
+        assert!(head < pxd.len() / 2, "{head} bytes for {}", pxd.len());
+        let img = crate::sysupdate::fake::uimage(crate::sysupdate::COMPATIBLE);
+        for (p, data) in [("uImage", &img[..]), ("www/index.html", b"<html>")] {
+            write_file(&d.join(p), data, 0o644).unwrap();
+        }
+        // What the RAM check counts: the gzipped program, not the program.
+        assert!(tree(&d).iter().all(|(p, _)| p != "pxd"));
+        let mark = Mark {
+            build: build_of(MARK.as_bytes()).unwrap(),
+            at: 1,
+            by: "admin".into(),
+            signed: None,
+            why: None,
+            kernel: Some("20261209T0000Z abcdef1".into()),
+        };
+        let (rd, at) = initrd(&d, &mark).unwrap();
+        assert_eq!(&rd[at.clone()], &img[..], "the kernel's range");
+        assert!(
+            tree(&d).is_empty(),
+            "each file leaves RAM's staging once it's in"
+        );
+        // As the kernel unpacks it (init/initramfs.c): a gzip member (its length counts its 8-byte trailer),
+        // zeros up to a 4-byte boundary, then a plain archive.
+        let mut gz = flate2::bufread::GzDecoder::new(&rd[..]);
+        let mut first = Vec::new();
+        gz.read_to_end(&mut first).unwrap();
+        let used = rd.len() - gz.into_inner().len();
+        let (entries, end) = cpio_entries(&first);
+        assert_eq!(
+            end,
+            first.len(),
+            "nothing after the first archive's trailer"
+        );
+        assert_eq!(
+            entries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["update", "update/pxd"]
+        );
+        assert_eq!(entries[1].1, pxd);
+        let plain = used.next_multiple_of(4);
+        assert!(rd[used..plain].iter().all(|&b| b == 0));
+        let (entries, end) = cpio_entries(&rd[plain..]);
+        assert_eq!(plain + end, rd.len());
+        assert_eq!(
+            entries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            [
+                "update/www",
+                "update/uImage",
                 "update/www/index.html",
                 "update/build.json",
                 "update/since",

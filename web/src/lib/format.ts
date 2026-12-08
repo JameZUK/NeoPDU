@@ -5,6 +5,19 @@ export const volts = (v: number) => Math.round(v) + ' V';
 export const energy = (wh: number) =>
   wh >= 1_000_000 ? (wh / 1_000_000).toFixed(2) + ' MWh' : wh >= 1000 ? (wh / 1000).toFixed(2) + ' kWh' : wh.toFixed(1) + ' Wh';
 export const pf = (p: number) => p.toFixed(2);
+/** Energy for statistics: "850 Wh", "12.4 kWh", "1,204 kWh". */
+export const kwh = (wh: number) =>
+  wh < 1000 ? Math.round(wh) + ' Wh' : wh < 100_000 ? (wh / 1000).toFixed(wh < 10_000 ? 2 : 1) + ' kWh' : Math.round(wh / 1000).toLocaleString() + ' kWh';
+/** Money in the PDU's currency ("£3.42"); a plain number without one. */
+export function money(v: number, currency: string) {
+  if (!currency) return v.toFixed(2);
+  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(v); } catch { return `${v.toFixed(2)} ${currency}`; }
+}
+/** A change as a signed percentage: "+12 %", "−3 %", "±0 %". */
+export function change(f: number) {
+  const p = Math.round(f * 100);
+  return (p > 0 ? '+' : p < 0 ? '−' : '±') + Math.abs(p) + ' %';
+}
 
 /** A value and its unit, split (for a big number with a small unit). */
 export function split(s: string): [string, string] {

@@ -16,11 +16,10 @@ fn main() {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     loop {
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         let _ = write!(
             out,
-            "\r\n{}: NeoPDU's serial console. Press Enter.\r\n",
-            host.trim()
+            "\r\n{}NeoPDU's serial console. Press Enter.\r\n",
+            hostname().map(|h| format!("{h}: ")).unwrap_or_default()
         );
         let _ = out.flush();
         let mut line = String::new();
@@ -120,6 +119,19 @@ unsafe extern "C" {
     fn setenv(name: *const c_char, value: *const c_char, overwrite: i32) -> i32;
     fn tcgetattr(fd: i32, t: *mut u32) -> i32;
     fn tcsetattr(fd: i32, when: i32, t: *const u32) -> i32;
+    fn gethostname(name: *mut c_char, len: usize) -> i32;
+}
+
+/// The host name (gethostname: the installed kernel has no `/proc/sys`), if one is set.
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 65];
+    // SAFETY: the buffer is writable for its whole length, one byte is kept for the terminating NUL.
+    if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let h = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!h.is_empty() && h != "(none)").then_some(h)
 }
 
 /// A login shell (`-sh`, so it reads /etc/profile), in place of this program.

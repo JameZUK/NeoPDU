@@ -113,6 +113,21 @@ fn mqtt_with_home_assistant_discovery() {
     assert_eq!(v["state"], "ON");
     assert!(v["current"].as_f64().unwrap() > 0.2 && v["power"].as_f64().unwrap() > 5.0);
     assert!(find(&msgs, "pdu/desk/inlet/state").is_some());
+    // Statistics, at connect (nulls where there isn't the history), retained.
+    let s = find(&msgs, "pdu/desk/inlet/stats").expect("inlet statistics");
+    let v: serde_json::Value = serde_json::from_str(&s.1).unwrap();
+    assert!(
+        s.2 && v.get("avg_24h").is_some() && v.get("month_cost").is_some(),
+        "{v}"
+    );
+    assert!(find(&msgs, "pdu/desk/outlet/8/stats").is_some());
+    assert!(
+        find(
+            &msgs,
+            "homeassistant/sensor/desk/inlet_stats_peak_24h/config"
+        )
+        .is_some()
+    );
     // Groups: "lab" (outlet 5) may be switched, "rack" (1 and 5) may not, as outlet 1 may not.
     assert!(find(&msgs, "homeassistant/switch/desk/group_lab/config").is_some());
     assert!(find(&msgs, "homeassistant/button/desk/group_lab_cycle/config").is_some());
@@ -188,6 +203,9 @@ fn mqtt_with_home_assistant_discovery() {
         "pdu/desk/group/lab/state",
         "homeassistant/switch/desk/group_lab/config",
         "pdu/desk/inlet/state",
+        "pdu/desk/inlet/stats",
+        "pdu/desk/outlet/8/stats",
+        "homeassistant/sensor/desk/outlet8_stats_trend/config",
         "pdu/desk/status",
     ] {
         let m = find(&msgs, t).unwrap_or_else(|| panic!("{t} not cleared"));

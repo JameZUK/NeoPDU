@@ -5,11 +5,31 @@ use crate::bus::{Bus, BusError, BusStats};
 use px_relay::regs::{self, Image, bits};
 use px_relay::topo::Model;
 
-/// A simulated load: RMS current (mA) and power factor (×1000) while its outlet is on.
+/// A simulated load: RMS current (mA) and power factor (×1000) while its outlet is on, and how much it follows
+/// the day-to-day part of [`rhythm`] (0-1) when the bus keeps one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Load {
     pub milliamps: u32,
     pub pf_milli: u32,
+    pub swing: f64,
+}
+
+/// `pxd --sim`'s made-up day, by which a load's current is multiplied at time `t`, and its made-up history's
+/// (`backfill_sim_history`), so the two join up: busy by day, quiet at night (UTC), quieter at weekends, some
+/// noise from one day to the next and a slow rise. `swing`: how much the load follows the day-to-day part;
+/// `ago`: days before now.
+pub fn rhythm(t: u64, swing: f64, ago: f64) -> f64 {
+    let hour = (t % 86400) as f64 / 3600.0;
+    let k = if (8.0..23.0).contains(&hour) {
+        1.0 + 0.6 * ((hour - 8.0) / 15.0 * std::f64::consts::PI).sin()
+    } else {
+        0.35
+    } * (1.0 + 0.08 * (t as f64 / 600.0).sin());
+    let day = (t / 86400) as f64;
+    let weekend = matches!((t / 86400 + 3) % 7, 5 | 6);
+    let s = 0.08 * (day * 1.7).sin() + 0.05 * (day * 0.61).sin() - if weekend { 0.15 } else { 0.0 }
+        + 0.004 * (30.0 - ago);
+    k * (1.0 + swing * s)
 }
 
 struct Psoc {
@@ -31,6 +51,8 @@ pub struct Inner {
     pub offline: Vec<u8>,
     /// Tests: this many block reads fail (writes still land).
     pub fail_reads: u32,
+    /// `pxd --sim`: loads follow [`rhythm`] (tests keep them steady).
+    pub rhythm: bool,
 }
 
 /// The simulated bus. Clones share the boards, so a test (or a dev endpoint) can keep a handle
@@ -80,6 +102,7 @@ impl SimBus {
             sticky_flag: Vec::new(),
             offline: Vec::new(),
             fail_reads: 0,
+            rhythm: false,
         })))
     }
 
@@ -146,14 +169,24 @@ impl SimBus {
         let l = |ma, pf| Load {
             milliamps: ma,
             pf_milli: pf,
+            swing: 0.5,
         };
         Self::new(
             Model::Px8x1,
             &[true, true, true, false, false, false, false, false],
             &[
-                l(282, 235),
-                l(153, 141),
-                l(161, 635),
+                Load {
+                    swing: 0.3,
+                    ..l(282, 235)
+                },
+                Load {
+                    swing: 0.2,
+                    ..l(153, 141)
+                },
+                Load {
+                    swing: 1.0,
+                    ..l(161, 635)
+                },
                 l(450, 990),
                 l(0, 0),
                 l(1200, 650),
@@ -221,6 +254,7 @@ impl Inner {
                 continue;
             }
             let jitter = 1.0 + (self.rand() - 0.5) * 0.04;
+            let now = crate::unix_now();
             let vj = (self.rand() * 3.0) as u8;
             let p = self
                 .psocs
@@ -234,7 +268,15 @@ impl Inner {
                 let load = p.loads[usize::from(k)];
                 let (cur, pf) = if on && load.milliamps > 0 {
                     (
-                        current_raw((f64::from(load.milliamps) * jitter) as u32),
+                        current_raw(
+                            (f64::from(load.milliamps)
+                                * jitter
+                                * if self.rhythm {
+                                    rhythm(now, load.swing, 0.0)
+                                } else {
+                                    1.0
+                                }) as u32,
+                        ),
                         (load.pf_milli * 100 / 392) as u8,
                     )
                 } else {

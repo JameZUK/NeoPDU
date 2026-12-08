@@ -15,12 +15,34 @@
   let altitude = $state<number | null>(null);
   let altitudeBase = $state<number | null>(null);
   let altitudeBusy = $state(false);
+  // Time and price: the PDU's timezone (its local days, for daily totals) and the electricity price.
+  type Tp = { timezone: string; price: string; currency: string };
+  let tp = $state<Tp | null>(null);
+  let tpBase = $state<Tp | null>(null);
+  let tpBusy = $state(false);
+  let tpDirty = $derived(!!tp && !!tpBase && !same(tp, tpBase));
+  let zones = $state<string[]>([]);
+  const browserZone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return ''; } })();
+  $effect(() => { api.timezones().then((z) => (zones = z.timezones)).catch(() => {}); });
+  const CURRENCIES = ['GBP', 'EUR', 'USD', 'CHF', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'CAD', 'AUD', 'NZD', 'JPY', 'INR', 'ZAR'];
   const take = (c: Config) => {
     const f = { startup_default: c.startup_default, sequence_delay_ms: c.sequence_delay_ms, cycle_delay_s: c.cycle_delay_s, current_hysteresis_a: c.current_hysteresis_a };
     form = f; base = { ...f };
     alarm = { ...c.controller }; alarmBase = { ...c.controller };
     altitude = c.altitude_m; altitudeBase = c.altitude_m;
+    const t = { timezone: c.timezone, price: c.price_per_kwh?.toString() ?? '', currency: c.currency };
+    tp = t; tpBase = { ...t };
   };
+  async function saveTp(e: SubmitEvent) {
+    e.preventDefault();
+    if (!tp) return;
+    tpBusy = true;
+    try {
+      const price = tp.price.trim() === '' ? null : Number(tp.price);
+      take(await api.patchSettings({ timezone: tp.timezone, price_per_kwh: price, currency: tp.currency.trim().toUpperCase() }));
+      ui.toast('Saved');
+    } catch (x) { err(x); } finally { tpBusy = false; }
+  }
   $effect(() => { api.settings().then(take).catch(err); });
 
   async function save(e: SubmitEvent) {
@@ -123,6 +145,43 @@
     </div>
   </form>
 {/if}
+{#if tp}
+  <form class="card" onsubmit={saveTp}>
+    <h2>Time and energy price</h2>
+    <p class="lead">For the statistics on the dashboard and each outlet's page, the API and Home Assistant.</p>
+    <div class="form-grid two">
+      <div class="field">
+        <label for="tz">Timezone</label>
+        <select id="tz" bind:value={tp.timezone}>
+          {#if !zones.includes(tp.timezone)}<option value={tp.timezone}>{tp.timezone}</option>{/if}
+          {#each zones as z}<option value={z}>{z.replace(/_/g, ' ')}</option>{/each}
+        </select>
+        <div class="help">
+          Where the PDU's days start and end, for its daily totals (daylight saving included).
+          {#if browserZone && browserZone !== tp.timezone && zones.includes(browserZone)}
+            <button type="button" class="linkish" onclick={() => tp && (tp.timezone = browserZone)}>Use this browser's: {browserZone.replace(/_/g, ' ')}</button>
+          {/if}
+        </div>
+      </div>
+      <div></div>
+      <div class="field">
+        <label for="price">Price per kWh</label>
+        <input id="price" type="number" min="0" max="100" step="any" placeholder="none" bind:value={tp.price} />
+        <div class="help">Your tariff's unit rate, in that currency (0.245 for 24.5p). Blank: no costs shown.</div>
+      </div>
+      <div class="field">
+        <label for="cur">Currency</label>
+        <input id="cur" list="currencies" maxlength="3" placeholder="GBP" autocapitalize="characters" bind:value={tp.currency} />
+        <datalist id="currencies">{#each CURRENCIES as c}<option value={c}></option>{/each}</datalist>
+        <div class="help">Its three-letter code (ISO 4217). Blank: costs as plain numbers.</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="primary" disabled={tpBusy || !tpDirty}>Save</button>
+      {#if tpDirty}<button type="button" class="ghost" onclick={() => tpBase && (tp = { ...tpBase })}>Discard changes</button>{/if}
+    </div>
+  </form>
+{/if}
 {#if altitude !== null}
   <form class="card" onsubmit={saveAltitude}>
     <h2>Site</h2>
@@ -140,3 +199,8 @@
   </form>
 {/if}
 </div>
+
+<style>
+  .linkish { border: none; background: none; padding: 0; color: var(--accent); font-size: inherit; cursor: pointer; display: block; margin-top: 3px; }
+  .linkish:hover { text-decoration: underline; }
+</style>

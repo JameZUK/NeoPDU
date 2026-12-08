@@ -17,6 +17,10 @@
   --crit: #dc2626;
   --crit-soft: #fee2e2;
   --shadow: 0 1px 2px rgb(15 23 42 / 0.05), 0 4px 14px rgb(15 23 42 / 0.04);
+  /* Chart series (outlets), in this fixed order; checked for colour-blind separation on the panel. */
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --series-5: #ee7fac; --series-6: #008a17; --series-7: #6a4ce2; --series-8: #ec4647;
+  --series-other: #a3adbb;
   --radius: 14px;
   /* No system-ui: on some Linux setups fontconfig resolves it to a monospace font. */
   --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Adwaita Sans', Cantarell, 'Noto Sans', Ubuntu,
@@ -43,6 +47,9 @@
     --warn-soft: #3a2a0c;
     --crit: #f87171;
     --crit-soft: #3d1515;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+    --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef; --series-8: #eb6263;
+    --series-other: #55627a;
     --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px rgb(0 0 0 / 0.22);
     color-scheme: dark;
   }
@@ -65,6 +72,9 @@
   --warn-soft: #3a2a0c;
   --crit: #f87171;
   --crit-soft: #3d1515;
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+  --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef; --series-8: #eb6263;
+  --series-other: #55627a;
   --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px rgb(0 0 0 / 0.22);
   color-scheme: dark;
 }

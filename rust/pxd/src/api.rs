@@ -6,6 +6,7 @@
 use crate::auth::{Auth, AuthError, LoginStep, Principal, Role};
 use crate::config::{Config, ContactType, MAX_SENSORS, NormalState, OutletConfig, Startup};
 use crate::engine::{Command, Refused, Shared, Update};
+use crate::history::{HOUR, MINUTE, QUARTER};
 use crate::http::{Body, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -69,6 +70,29 @@ fn auth_error(e: AuthError) -> Response {
         AuthError::Busy => 503,
     };
     Response::error(code, &e.to_string())
+}
+
+/// A history request's `res` (`1m`, `15m` or `1h`; `default` without one) and `hours` (1-720; `1m` keeps 24;
+/// without one `default_hours`, or with 0 there 24 for `1m` and 720 otherwise).
+fn history_query(req: &Request, default: u64, default_hours: u64) -> Result<(u64, u64), Response> {
+    let res = match req.query_param("res") {
+        None => default,
+        Some("1m") => MINUTE,
+        Some("15m") => QUARTER,
+        Some("1h") => HOUR,
+        Some(_) => return Err(Response::error(400, "res: 1m, 15m or 1h")),
+    };
+    let max = if res == MINUTE { 24 } else { 720 };
+    let hours = match req.query_param("hours") {
+        None if default_hours > 0 => default_hours,
+        None => max,
+        Some(h) => match h.parse::<u64>() {
+            Ok(h) if (1..=max).contains(&h) => h,
+            _ if res == MINUTE => return Err(Response::error(400, "hours: 1-24 for res=1m")),
+            _ => return Err(Response::error(400, "hours: 1-720")),
+        },
+    };
+    Ok((res, hours))
 }
 
 /// For a PATCH field that can be cleared: missing is `None` (leave it), `null` is `Some(None)` (clear it). Serde
@@ -584,8 +608,14 @@ impl Ctx {
                 Ok(n) if n >= 1 => self.history(&req, n),
                 _ => Response::error(404, "no such outlet"),
             },
+            ("GET", ["outlets", n, "stats"]) => match n.parse::<usize>() {
+                Ok(n) if n >= 1 => self.stats(&req, Some(n)),
+                _ => Response::error(404, "no such outlet"),
+            },
             ("GET", ["history", "inlet"]) => self.history(&req, 0),
             ("GET", ["history", "outlets"]) => self.history_outlets(&req),
+            ("GET", ["history", "daily"]) => self.history_daily(&req),
+            ("GET", ["stats"]) => self.stats(&req, None),
             ("GET", ["groups"]) => Response::json(200, &self.group_views()),
             ("GET", ["groups", id]) => match self.group_views().into_iter().find(|g| g.id == *id) {
                 Some(g) => Response::json(200, &g),
@@ -632,6 +662,10 @@ impl Ctx {
                 Response::json(200, &v)
             }
             ("PATCH", ["settings"]) => self.patch_settings(&req, &who),
+            ("GET", ["settings", "timezones"]) => Response::json(
+                200,
+                &json!({ "timezones": crate::tz::names().collect::<Vec<_>>() }),
+            ),
             ("GET", ["settings", "syslog"]) if who.is_admin() => self.get_syslog(),
             ("PATCH", ["settings", "syslog"]) if who.is_admin() => self.patch_syslog(&req, &who),
             ("POST", ["settings", "syslog", "test"]) if who.is_admin() => self.test_syslog(&req),
@@ -1129,6 +1163,10 @@ impl Ctx {
             current_hysteresis_a: Option<f64>,
             controller: Option<C>,
             altitude_m: Option<f64>,
+            #[serde(default, deserialize_with = "nullable")]
+            price_per_kwh: Option<Option<f64>>,
+            currency: Option<String>,
+            timezone: Option<String>,
         }
         #[derive(Deserialize)]
         struct C {
@@ -1160,6 +1198,15 @@ impl Ctx {
         }
         if let Some(v) = p.altitude_m {
             next.altitude_m = v;
+        }
+        if let Some(v) = p.price_per_kwh {
+            next.price_per_kwh = v;
+        }
+        if let Some(v) = p.currency {
+            next.currency = v.trim().to_ascii_uppercase();
+        }
+        if let Some(v) = p.timezone {
+            next.timezone = v.trim().to_string();
         }
         if let Some(c) = p.controller {
             let n = &mut next.controller;
@@ -1739,25 +1786,16 @@ impl Ctx {
     /// `?res=1m|15m&hours=N`: `{"res_s": 60, "points": [[t, p_min, p_avg, p_max, i_avg, i_max], ...]}`.
     /// Every outlet's average power at 15-minute resolution (the dashboard's sparklines, one request).
     fn history_outlets(&self, req: &Request) -> Response {
-        use crate::history::QUARTER;
-        let hours: u64 = req
-            .query_param("hours")
-            .and_then(|h| h.parse().ok())
-            .unwrap_or(24)
-            .min(720);
+        let (res, hours) = match history_query(req, QUARTER, 24) {
+            Ok(q) => q,
+            Err(r) => return r,
+        };
         let from = crate::unix_now().saturating_sub(hours * 3600);
         let n = self.shared.snapshot().outlets.len();
-        // Copied out under the lock, which the bus thread also needs; JSON after.
-        let series: Vec<Vec<crate::history::Point>> = {
-            let h = self
-                .shared
-                .history
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (1..=n)
-                .map(|i| h.get(i, QUARTER, from).unwrap_or_default())
-                .collect()
-        };
+        // One series at a time under the lock, which the bus thread also needs; JSON after.
+        let series: Vec<Vec<crate::history::Point>> = (1..=n)
+            .map(|i| self.points(i, res, from).unwrap_or_default())
+            .collect();
         let outlets: Vec<Vec<serde_json::Value>> = series
             .iter()
             .map(|pts| {
@@ -1766,27 +1804,133 @@ impl Ctx {
                     .collect()
             })
             .collect();
-        Response::json(200, &json!({ "res_s": QUARTER, "outlets": outlets }))
+        Response::json(200, &json!({ "res_s": res, "outlets": outlets }))
     }
 
-    fn history(&self, req: &Request, which: usize) -> Response {
-        use crate::history::{MINUTE, QUARTER};
-        let res = if req.query_param("res") == Some("15m") {
-            QUARTER
-        } else {
-            MINUTE
+    /// `GET /history/daily`: each local day's energy, from the year of daily totals (`daily.rs`) and the
+    /// 15-minute history's last 30 days.
+    fn history_daily(&self, req: &Request) -> Response {
+        let days: i64 = match req.query_param("days") {
+            None => crate::daily::DAYS as i64,
+            Some(v) => match v.parse() {
+                Ok(d) if (1..=crate::daily::DAYS as i64).contains(&d) => d,
+                _ => return Response::error(400, "days: 1-366"),
+            },
         };
-        let hours: u64 = req
-            .query_param("hours")
-            .and_then(|h| h.parse().ok())
-            .unwrap_or(if res == MINUTE { 24 } else { 720 });
-        let from = crate::unix_now().saturating_sub(hours * 3600);
-        let pts = self
+        let (tz, timezone) = {
+            let c = self.shared.config.read().unwrap_or_else(|e| e.into_inner());
+            (c.tz(), c.timezone.clone())
+        };
+        let now = crate::unix_now();
+        let n = self.shared.snapshot().outlets.len();
+        // One series at a time under the history lock; worked out after.
+        let series = |which: usize| {
+            let h = self
+                .shared
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let q = h
+                .get(which, QUARTER, now.saturating_sub(31 * 86400))
+                .unwrap_or_default();
+            let year = crate::stats::year_days(&h, which);
+            drop(h);
+            crate::stats::daily(&q, &year, now, &tz, days)
+        };
+        let inlet = series(0);
+        let outlets: Vec<_> = (1..=n).map(series).collect();
+        Response::json(
+            200,
+            &json!({ "timezone": timezone, "res": "day", "inlet": inlet, "outlets": outlets }),
+        )
+    }
+
+    /// Series `which`'s points at `res` (MINUTE, QUARTER or HOUR) from `from` on.
+    fn points(&self, which: usize, res: u64, from: u64) -> Option<Vec<crate::history::Point>> {
+        let h = self
             .shared
             .history
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(which, res, from);
+            .unwrap_or_else(|e| e.into_inner());
+        if res == HOUR {
+            let q = h.get(which, QUARTER, from - from % HOUR)?;
+            drop(h);
+            Some(crate::history::hourly(&q))
+        } else {
+            h.get(which, res, from)
+        }
+    }
+
+    /// `GET /stats` (`outlet` None) and `GET /outlets/{n}/stats`.
+    fn stats(&self, req: &Request, outlet: Option<usize>) -> Response {
+        let hours: u64 = match req.query_param("hours") {
+            None => 24,
+            Some(h) => match h.parse() {
+                Ok(h) if (1..=720).contains(&h) => h,
+                _ => return Response::error(400, "hours: 1-720"),
+            },
+        };
+        let (tz, timezone, price, currency) = {
+            let c = self.shared.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                c.tz(),
+                c.timezone.clone(),
+                c.price_per_kwh,
+                c.currency.clone(),
+            )
+        };
+        let now = crate::unix_now();
+        let of = |which: usize| {
+            crate::stats::gather(&self.shared.history, which, hours, now)
+                .map(|p| crate::stats::of(&p, hours, now, &tz, price))
+        };
+        let mut out = json!({
+            "now": now, "hours": hours, "timezone": timezone,
+            "price": price.map(|p| json!({ "per_kwh": p, "currency": currency })),
+        });
+        if let Some(n) = outlet {
+            let Some(s) = of(n) else {
+                return Response::error(404, "no such outlet");
+            };
+            out["n"] = json!(n);
+            if let (Some(o), serde_json::Value::Object(f)) = (
+                out.as_object_mut(),
+                serde_json::to_value(&s).unwrap_or_default(),
+            ) {
+                o.extend(f);
+            }
+            return Response::json(200, &out);
+        }
+        let Some(inlet) = of(0) else {
+            return Response::error(500, "no inlet history");
+        };
+        let n = self.shared.snapshot().outlets.len();
+        let outlets: Vec<serde_json::Value> = (1..=n)
+            .filter_map(|i| of(i).map(|s| (i, s)))
+            .map(|(i, s)| {
+                let share = (inlet.range.energy_wh >= 0.5)
+                    .then(|| (s.range.energy_wh / inlet.range.energy_wh * 1000.0).round() / 1000.0);
+                let mut range = serde_json::to_value(s.range).unwrap_or_default();
+                range["share"] = json!(share);
+                let mut trend = serde_json::to_value(&s.trend).unwrap_or_default();
+                if let Some(o) = trend.as_object_mut() {
+                    o.remove("days");
+                }
+                json!({ "n": i, "range": range, "compare": s.compare, "trend": trend })
+            })
+            .collect();
+        out["inlet"] = serde_json::to_value(&inlet).unwrap_or_default();
+        out["outlets"] = json!(outlets);
+        Response::json(200, &out)
+    }
+
+    fn history(&self, req: &Request, which: usize) -> Response {
+        let (res, hours) = match history_query(req, MINUTE, 0) {
+            Ok(q) => q,
+            Err(r) => return r,
+        };
+        let from = crate::unix_now().saturating_sub(hours * 3600);
+        let pts = self.points(which, res, from);
         match pts {
             Some(pts) => {
                 let r2 = |x: f32| (f64::from(x) * 100.0).round() / 100.0;

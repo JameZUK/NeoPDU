@@ -414,6 +414,21 @@ pub fn import(
             cfg.altitude_m = m;
         }
     }
+    // Stock's timezone (an IANA name), if NeoPDU knows it.
+    if let Some(name) = k
+        .get("time.timezone_name")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        if crate::tz::posix(name).is_none() {
+            warnings.push(format!(
+                "timezone {name:?}: not one NeoPDU knows; set it in Settings › General"
+            ));
+        } else if name != cfg.timezone {
+            changes.push(format!("timezone: {} -> {name}", cfg.timezone));
+            cfg.timezone = name.to_string();
+        }
+    }
     // Groups: 255 is stock's power-on sequence order; others are user groups.
     let mut groups: BTreeMap<u32, (String, Vec<u8>)> = BTreeMap::new();
     for (key, v) in &k {
@@ -873,7 +888,9 @@ extsens._e_.3.type=0\n\
 extsens._e_.4.name=Inlet probe\n\
 extsens._e_.4.rom_code={rom}\n\
 extsens._e_.4.serial_num=NA\n\
-extsens._e_.4.type=0\n"
+extsens._e_.4.type=0\n\
+time.apply_dst=no\n\
+.timezone_name=Europe/London\n"
         );
         let mut current = Config::for_outlets("8x1", 8);
         // The humidity sensor's temperature is known here already.
@@ -892,6 +909,26 @@ extsens._e_.4.type=0\n"
         let c = &i.config;
         c.validate(8).unwrap();
         assert_eq!(c.altitude_m, 305.0, "1000 ft");
+        assert_eq!(c.timezone, "Europe/London");
+        assert!(
+            i.changes
+                .iter()
+                .any(|l| l == "timezone: UTC -> Europe/London")
+        );
+        let unknown = import(
+            &text.replace("Europe/London", "Mars/Olympus_Mons"),
+            None,
+            &current,
+            8,
+        )
+        .unwrap();
+        assert_eq!(unknown.config.timezone, "UTC");
+        assert!(
+            unknown
+                .warnings
+                .iter()
+                .any(|w| w.contains("Mars/Olympus_Mons"))
+        );
         let t = &c.sensors[0];
         assert_eq!(
             (

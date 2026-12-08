@@ -324,17 +324,33 @@ pub const ENDPOINTS: &[Ep] = &[
             path("n", "Outlet number, from 1.", "4"),
             query(
                 "res",
-                "1m (the default: per minute, 24 hours kept) or 15m (per 15 minutes, 30 days).",
+                "1m (the default: per minute, 24 hours kept), 15m (per 15 minutes, 30 days) or 1h (each hour's average of its 15-minute points).",
                 "1m",
             ),
             query(
                 "hours",
-                "How far back (default 24 for 1m, 720 for 15m).",
+                "How far back: 1-24 for 1m, 1-720 otherwise (default 24 for 1m, 720 for the others).",
                 "1",
             ),
         ],
         returns: "{\"res_s\": seconds per point, \"points\": [[time, W min, W avg, W max, A avg, A max], ...]}",
         example: r#"{"res_s": 60, "points": [[1796633580, 43.96, 44.1, 44.3, 0.62, 0.63]]}"#,
+        ..EP
+    },
+    Ep {
+        group: "Outlets",
+        path: "/outlets/{n}/stats",
+        summary: "One outlet's statistics: averages, comparisons, daily energy and trend",
+        about: "As GET /stats gives the inlet, for one outlet, with its daily energy.",
+        params: &[
+            path("n", "Outlet number, from 1.", "3"),
+            query(
+                "hours",
+                "The range: 1-720 hours back from now (default 24).",
+                "24",
+            ),
+        ],
+        returns: "{now, hours, timezone, price, n, range, compare, trend}: as GET /stats's inlet.",
         ..EP
     },
     // ---- Beeper
@@ -475,12 +491,12 @@ pub const ENDPOINTS: &[Ep] = &[
         params: &[
             query(
                 "res",
-                "1m (per minute, 24 hours kept) or 15m (per 15 minutes, 30 days).",
+                "1m (the default: per minute, 24 hours kept), 15m (per 15 minutes, 30 days) or 1h (each hour's average of its 15-minute points).",
                 "1m",
             ),
             query(
                 "hours",
-                "How far back (default 24 for 1m, 720 for 15m).",
+                "How far back: 1-24 for 1m, 1-720 otherwise (default 24 for 1m, 720 for the others).",
                 "1",
             ),
         ],
@@ -491,13 +507,55 @@ pub const ENDPOINTS: &[Ep] = &[
     Ep {
         group: "History",
         path: "/history/outlets",
-        summary: "Every outlet's power over time, per 15 minutes",
+        summary: "Every outlet's power over time",
+        params: &[
+            query(
+                "res",
+                "15m (the default: per 15 minutes, 30 days kept), 1m (per minute, 24 hours) or 1h (each hour's average of its 15-minute points).",
+                "15m",
+            ),
+            query(
+                "hours",
+                "How far back: 1-24 for 1m, 1-720 otherwise (default 24).",
+                "24",
+            ),
+        ],
+        returns: "{\"res_s\": seconds per point, \"outlets\": [[[time, W avg], ...] for outlet 1, ...]}",
+        example: r#"{"res_s": 900, "outlets": [[[1796630400, 14.8], [1796631300, 15.1]], [[1796630400, 0.0], [1796631300, 0.0]]]}"#,
+        ..EP
+    },
+    Ep {
+        group: "History",
+        path: "/history/daily",
+        summary: "Each day's energy, for a year",
+        about: "Days are local days in the timezone setting (a daylight saving change makes one of 23 or 25 hours). The last 30 come from the 15-minute history, so a timezone change shows there at once; days before are the totals kept when each day ended (a year of them), with the boundaries of the timezone they ended in. Days without history are left out; today so far is last.",
+        params: &[query(
+            "days",
+            "How many days back, today included: 1-366 (default 366).",
+            "366",
+        )],
+        returns: "{\"timezone\": the setting, \"res\": \"day\", \"inlet\": [[local midnight, Wh, average W, coverage, peak W], ...], \"outlets\": [[...] for outlet 1, ...]}, oldest first. Average W: the energy over the time with history; coverage: the share of the day's 15-minute buckets with history (today's: of those so far).",
+        example: r#"{"timezone": "Europe/London", "res": "day", "inlet": [[1765152000, 1032.4, 43.0, 1.0, 74.0], [1796688000, 527.0, 43.9, 1.0, 73.4]], "outlets": [[[1765152000, 350.1, 14.6, 1.0, 17.0], [1796688000, 178.8, 14.9, 1.0, 17.2]]]}"#,
+        ..EP
+    },
+    Ep {
+        group: "History",
+        path: "/stats",
+        summary: "Statistics: averages, comparisons, daily energy, trend and cost",
+        about: "For the inlet (the whole PDU) and each outlet. range: the last `hours`: average, lowest (the load that's always there) and highest power, energy, cost, and coverage (the share of the range with history; a PDU that was off or is new has less). compare: the last 24 hours against the 24 before, the last 7 days against the 7 before; change is a fraction (0.12 = 12 % more), null without half of each window or under 0.5 W before. trend: the inlet's energy per local day for the last 30 days (the timezone setting's days, so a daylight saving change makes a day of 23 or 25 hours; today so far last), the slope of the daily average over complete days (W a day, from 7 days of history), a 30-day month at the last 7 days' average, with its cost, and the energy of the last 365 days (today's included; the days with history are year_days, see GET /history/daily). Costs need a price per kWh (PATCH /settings).",
         params: &[query(
             "hours",
-            "How far back, up to 720 (default 24).",
+            "The range: 1-720 hours back from now (default 24; up to 24 from the 1-minute history, longer from the 15-minute).",
             "24",
         )],
-        returns: "{\"res_s\": 900, \"outlets\": [[[time, W avg], ...] for outlet 1, ...]}",
+        returns: "{now, hours, timezone, price: {per_kwh, currency} or null, inlet: {range, compare, trend}, outlets: [{n, range (with share: of the inlet's energy), compare, trend (without days)}, ...]}. range: {avg_w, min_w, peak_w, energy_wh, cost, coverage}; compare: {day, week}, each {now_w, before_w, change}; trend: {days: [[local midnight, Wh, average W, coverage], ...], w_per_day, month_kwh, month_cost, year_kwh, year_cost, year_days}.",
+        example: r#"{"now": 1796731200, "hours": 24, "timezone": "Europe/London", "price": {"per_kwh": 0.25, "currency": "GBP"},
+ "inlet": {"range": {"avg_w": 43.9, "min_w": 13.1, "peak_w": 73.4, "energy_wh": 1053.6, "cost": 0.26, "coverage": 1.0},
+  "compare": {"day": {"now_w": 43.9, "before_w": 41.2, "change": 0.066}, "week": {"now_w": 42.0, "before_w": 42.3, "change": -0.007}},
+  "trend": {"days": [[1794268800, 1010.2, 42.1, 1.0], [1796688000, 527.0, 43.9, 1.0]], "w_per_day": 0.12, "month_kwh": 30.24, "month_cost": 7.56, "year_kwh": 371.9, "year_cost": 92.98, "year_days": 365}},
+ "outlets": [{"n": 1, "range": {"avg_w": 14.9, "min_w": 13.0, "peak_w": 17.2, "energy_wh": 357.6, "cost": 0.09, "coverage": 1.0, "share": 0.339},
+  "compare": {"day": {"now_w": 14.9, "before_w": 14.6, "change": 0.021}, "week": {"now_w": 14.7, "before_w": 14.7, "change": 0.0}},
+  "trend": {"w_per_day": 0.01, "month_kwh": 10.58, "month_cost": 2.65, "year_kwh": 128.4, "year_cost": 32.1, "year_days": 365}}]}"#,
         ..EP
     },
     // ---- Settings
@@ -505,11 +563,12 @@ pub const ENDPOINTS: &[Ep] = &[
         group: "Settings",
         path: "/settings",
         summary: "The PDU's settings",
-        about: "Outlet names and power-on states, delays, alarm thresholds, groups, the beeper and the controller's temperature limits, the external sensors' settings and the site's altitude. The MQTT part is for admins only.",
+        about: "Outlet names and power-on states, delays, alarm thresholds, groups, the beeper and the controller's temperature limits, the external sensors' settings, the site's altitude, the price of energy and the timezone. The MQTT part is for admins only.",
         returns: "The settings.",
         example: r#"{"startup_default": "last", "sequence_delay_ms": 1000, "cycle_delay_s": 10, "current_hysteresis_a": 0.1,
  "outlets": [{"name": "NAS", "startup": null, "cycle_delay_s": null, "current_warn_a": null, "current_crit_a": null}], "groups": [],
- "controller": {"beeper": true, "temperature_low_c": 20.0, "temperature_high_c": 65.0}, "sensors": [], "sensor_imports": [], "altitude_m": 0.0}"#,
+ "controller": {"beeper": true, "temperature_low_c": 20.0, "temperature_high_c": 65.0}, "sensors": [], "sensor_imports": [], "altitude_m": 0.0,
+ "price_per_kwh": 0.25, "currency": "GBP", "timezone": "Europe/London"}"#,
         ..EP
     },
     Ep {
@@ -520,10 +579,20 @@ pub const ENDPOINTS: &[Ep] = &[
         about: "Only the fields sent change.",
         access: Access::Admin,
         body: r#"{"startup_default": "last", "sequence_delay_ms": 1000, "cycle_delay_s": 10, "current_hysteresis_a": 0.1,
- "controller": {"beeper": true, "temperature_low_c": 20, "temperature_high_c": 65}, "altitude_m": 0}"#,
-        body_about: "startup_default: \"on\", \"off\" or \"last\", for outlets without their own; sequence_delay_ms: between outlets switched together; cycle_delay_s: off time in a cycle; current_hysteresis_a: how far below a threshold an alarm clears. controller (each field optional): beeper: whether alarms sound it; temperature_low_c / temperature_high_c: the controller's temperature limits (-40 to 125 °C, at least 2 °C apart; an alarm at or beyond one, cleared 1 °C back inside). altitude_m: the site's height above sea level, 0-10000 m, which air pressure sensors correct for.",
+ "controller": {"beeper": true, "temperature_low_c": 20, "temperature_high_c": 65}, "altitude_m": 0,
+ "price_per_kwh": 0.25, "currency": "GBP", "timezone": "Europe/London"}"#,
+        body_about: "startup_default: \"on\", \"off\" or \"last\", for outlets without their own; sequence_delay_ms: between outlets switched together; cycle_delay_s: off time in a cycle; current_hysteresis_a: how far below a threshold an alarm clears. controller (each field optional): beeper: whether alarms sound it; temperature_low_c / temperature_high_c: the controller's temperature limits (-40 to 125 °C, at least 2 °C apart; an alarm at or beyond one, cleared 1 °C back inside). altitude_m: the site's height above sea level, 0-10000 m, which air pressure sensors correct for. price_per_kwh: what a kWh costs, more than 0 and at most 100, or null for no costs; currency: its ISO 4217 code (GBP, EUR, USD), or \"\" to show costs as plain numbers. timezone: an IANA name from GET /settings/timezones (default UTC): the PDU's days, for the statistics' daily energy.",
         returns: "The settings.",
         warn: "Changes the PDU's settings.",
+        ..EP
+    },
+    Ep {
+        group: "Settings",
+        path: "/settings/timezones",
+        summary: "The timezones the PDU knows",
+        about: "IANA names, for the timezone setting (PATCH /settings). Each is evaluated from its current rule, daylight saving time included.",
+        returns: "{\"timezones\": [names, in order]}",
+        example: r#"{"timezones": ["Africa/Abidjan", "Africa/Accra", "...", "Europe/London", "...", "UTC"]}"#,
         ..EP
     },
     Ep {

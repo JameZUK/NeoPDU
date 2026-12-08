@@ -132,6 +132,23 @@ impl Series {
         true
     }
 
+    /// Points with `from <= t < to`, the bucket in progress too (a day's last bucket, closed at the next
+    /// reading, is counted even before that comes).
+    pub fn between(&self, from: u64, to: u64) -> Vec<Point> {
+        let a = self.points.partition_point(|p| u64::from(p.t) < from);
+        let b = self.points.partition_point(|p| u64::from(p.t) < to);
+        let mut v: Vec<Point> = self.points.range(a..b).copied().collect();
+        if let Some(open) = self
+            .acc
+            .clone()
+            .close()
+            .filter(|p| (from..to).contains(&u64::from(p.t)))
+        {
+            v.push(open);
+        }
+        v
+    }
+
     /// Closed points from `from` on, plus the bucket in progress (so a chart reaches "now").
     pub fn since(&self, from: u64) -> Vec<Point> {
         let mut v: Vec<Point> = self
@@ -154,10 +171,14 @@ pub struct History {
     pub quarter: Vec<Series>,
     /// 15-minute points closed since the last `take_slots` (to write to the file).
     closed: Vec<(u8, Point)>,
+    /// A year of daily totals (`daily.rs`).
+    pub daily: crate::daily::Daily,
 }
 
 pub const MINUTE: u64 = 60;
 pub const QUARTER: u64 = 900;
+/// The hourly points made from the 15-minute ones (`hourly`).
+pub const HOUR: u64 = 3600;
 /// The 15-minute buckets kept: 30 days.
 const SLOTS: usize = 30 * 96;
 const MAGIC: &[u8; 4] = b"PXR1";
@@ -169,6 +190,32 @@ const SERIES_BYTES: usize = 10;
 const V1_MAGIC: &[u8; 4] = b"PXH1";
 const V1_RECORD: usize = 25;
 
+/// Hourly points from 15-minute ones, in time order: each hour's average of the averages its buckets
+/// have (an hour with a bucket missing averages the ones there), its lowest and highest.
+pub fn hourly(q: &[Point]) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::new();
+    let mut n = 0u32;
+    for p in q {
+        let t = p.t - p.t % HOUR as u32;
+        match out.last_mut() {
+            Some(h) if h.t == t => {
+                n += 1;
+                let k = n as f32;
+                h.p_avg += (p.p_avg - h.p_avg) / k;
+                h.i_avg += (p.i_avg - h.i_avg) / k;
+                h.p_min = h.p_min.min(p.p_min);
+                h.p_max = h.p_max.max(p.p_max);
+                h.i_max = h.i_max.max(p.i_max);
+            }
+            _ => {
+                n = 1;
+                out.push(Point { t, ..*p });
+            }
+        }
+    }
+    out
+}
+
 impl History {
     pub fn new(outlets: usize) -> Self {
         Self {
@@ -177,6 +224,7 @@ impl History {
                 .collect(),
             quarter: (0..=outlets).map(|_| Series::new(QUARTER, SLOTS)).collect(),
             closed: Vec::new(),
+            daily: crate::daily::Daily::new(outlets + 1),
         }
     }
 
@@ -401,6 +449,35 @@ fn check(t: u32, values: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::model::{Alarm, InletState, OutletState};
+
+    #[test]
+    fn hourly_points() {
+        let p = |t: u32, w: f32| Point {
+            t,
+            p_min: w - 1.0,
+            p_avg: w,
+            p_max: w + 1.0,
+            i_avg: w / 100.0,
+            i_max: w / 50.0,
+        };
+        // An hour of four buckets, then one of two (the others missing).
+        let q = [
+            p(3600, 10.0),
+            p(4500, 20.0),
+            p(5400, 30.0),
+            p(6300, 40.0),
+            p(7200, 50.0),
+            p(9000, 70.0),
+        ];
+        let h = hourly(&q);
+        assert_eq!(h.len(), 2);
+        assert_eq!(
+            (h[0].t, h[0].p_avg, h[0].p_min, h[0].p_max, h[0].i_max),
+            (3600, 25.0, 9.0, 41.0, 0.8)
+        );
+        assert_eq!((h[1].t, h[1].p_avg), (7200, 60.0));
+        assert!(hourly(&[]).is_empty());
+    }
 
     fn state(t: u64, p: f64) -> State {
         State {

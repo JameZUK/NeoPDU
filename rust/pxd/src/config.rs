@@ -343,6 +343,12 @@ pub struct Config {
     pub altitude_m: f64,
     pub syslog: SyslogSettings,
     pub email: EmailSettings,
+    /// The price of a kWh, for the costs in the statistics (`stats.rs`); none = no costs.
+    pub price_per_kwh: Option<f64>,
+    /// The price's currency, an ISO 4217 code ("GBP"), or empty (costs shown as plain numbers).
+    pub currency: String,
+    /// The PDU's timezone, an IANA name pxd knows (`tz.rs`): its days, for the statistics.
+    pub timezone: String,
 }
 
 /// An external sensor's settings.
@@ -556,11 +562,19 @@ impl Default for Config {
             altitude_m: 0.0,
             syslog: SyslogSettings::default(),
             email: EmailSettings::default(),
+            price_per_kwh: None,
+            currency: String::new(),
+            timezone: "UTC".into(),
         }
     }
 }
 
 impl Config {
+    /// The timezone's rule (UTC if the name isn't known: `validate` refuses that).
+    pub fn tz(&self) -> crate::tz::Tz {
+        crate::tz::zone(&self.timezone).unwrap_or(crate::tz::Tz::UTC)
+    }
+
     /// Defaults for `n_outlets` outlets named "Outlet 1".."Outlet n".
     pub fn for_outlets(model: &str, n_outlets: u8) -> Self {
         Self {
@@ -700,6 +714,23 @@ impl Config {
         }
         if !(0.0..=10000.0).contains(&self.altitude_m) {
             return Err("altitude: 0-10000 m".into());
+        }
+        if self
+            .price_per_kwh
+            .is_some_and(|p| !(p.is_finite() && p > 0.0 && p <= 100.0))
+        {
+            return Err("price per kWh: more than 0, at most 100".into());
+        }
+        if !(self.currency.is_empty()
+            || (self.currency.len() == 3 && self.currency.bytes().all(|b| b.is_ascii_uppercase())))
+        {
+            return Err("currency: a three-letter code (GBP, EUR, USD), or empty".into());
+        }
+        if crate::tz::posix(&self.timezone).is_none() {
+            return Err(format!(
+                "timezone {:?}: not one NeoPDU knows (GET /settings/timezones lists them)",
+                self.timezone
+            ));
         }
         if self.sensors.len() > MAX_SENSORS || self.sensor_imports.len() > MAX_SENSORS {
             return Err(format!("at most {MAX_SENSORS} sensors"));

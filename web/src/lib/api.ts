@@ -92,7 +92,37 @@ export interface Config {
   cycle_delay_s: number; current_hysteresis_a: number; controller: ControllerSettings;
   /** The site's altitude (m): air pressure sensors correct for it. */
   altitude_m: number;
+  /** IANA name ("Europe/London"): the PDU's local days, for daily totals. */
+  timezone: string;
+  /** Electricity price per kWh, and its ISO 4217 currency ("GBP"; blank: none shown). */
+  price_per_kwh: number | null; currency: string;
 }
+
+/** Statistics (GET /stats): rolling windows, days in the PDU's timezone. */
+export interface RangeStats {
+  avg_w: number | null; min_w: number | null; peak_w: number | null; energy_wh: number; cost: number | null;
+  /** The share of the range with data, 0-1. */
+  coverage: number;
+  /** Outlets: its share of the inlet's energy in the range, 0-1. */
+  share?: number | null;
+}
+/** change: a fraction (0.12 = 12 % more); null when a window has too little data. */
+export interface Change { now_w: number | null; before_w: number | null; change: number | null }
+export interface TrendStats {
+  /** [local midnight, Wh, average W, coverage 0-1], oldest first, today (partial) last. */
+  days?: number[][];
+  w_per_day: number | null; month_kwh: number | null; month_cost: number | null;
+  /** The last 365 days' stored daily totals (today included), their cost and how many days have data. */
+  year_kwh?: number | null; year_cost?: number | null; year_days?: number;
+}
+/** A year of daily totals (GET /history/daily): [local midnight, Wh, average W, coverage 0-1, peak W]. */
+export interface Daily { timezone: string; inlet: number[][]; outlets: number[][][] }
+export interface SeriesStats { range: RangeStats; compare: { day: Change; week: Change }; trend: TrendStats }
+export interface Price { per_kwh: number; currency: string }
+export interface StatsHead { now: number; hours: number; timezone: string; price: Price | null }
+export interface Stats extends StatsHead { inlet: SeriesStats; outlets: (SeriesStats & { n: number })[] }
+export interface OutletStats extends StatsHead, SeriesStats { n: number }
+export type Res = '1m' | '15m' | '1h';
 export interface Mqtt {
   /** tls: MQTT over TLS, the broker's certificate checked against `ca` (PEM) or, blank, the public CAs. */
   enabled: boolean; host: string; port: number; tls: boolean; ca: string; username: string; node_id: string; base_topic: string;
@@ -250,7 +280,13 @@ export const api = {
   setSerialConsole: (mode: ConsoleMode, password?: string) =>
     call<SerialConsole>('PUT', '/settings/console', password ? { mode, password } : { mode }),
   forgetConsolePassword: () => call<SerialConsole>('DELETE', '/settings/console/password'),
-  historyOutlets: (hours = 24) => call<{ res_s: number; outlets: number[][][] }>('GET', `/history/outlets?hours=${hours}`),
+  /** Every outlet's average power: [[t, W], ...] per outlet. */
+  historyOutlets: (hours = 24, res: Res = '15m') =>
+    call<{ res_s: number; outlets: number[][][] }>('GET', `/history/outlets?res=${res}&hours=${hours}`),
+  stats: (hours: number) => call<Stats>('GET', `/stats?hours=${hours}`),
+  outletStats: (n: number, hours: number) => call<OutletStats>('GET', `/outlets/${n}/stats?hours=${hours}`),
+  timezones: () => call<{ timezones: string[] }>('GET', '/settings/timezones'),
+  daily: (days = 366) => call<Daily>('GET', `/history/daily?days=${days}`),
   outlets: () => call<Outlet[]>('GET', '/outlets'),
   action: (n: number, action: 'on' | 'off' | 'cycle') => call<Accepted>('POST', `/outlets/${n}/actions`, { action }),
   bulk: (outlets: number[], action: 'on' | 'off' | 'cycle') => call('POST', '/outlets/actions', { outlets, action }),
@@ -259,7 +295,7 @@ export const api = {
   groupIdentify: (id: string, seconds: number) => call<Accepted>('POST', `/groups/${encodeURIComponent(id)}/actions`, { action: 'identify', seconds }),
   beeper: (action: 'silence' | 'test') => call('POST', '/beeper/actions', { action }),
   patchOutlet: (n: number, p: Partial<OutletConfig>) => call<OutletConfig>('PATCH', `/outlets/${n}`, p),
-  history: (which: number | 'inlet', res: '1m' | '15m', hours: number) =>
+  history: (which: number | 'inlet', res: Res, hours: number) =>
     call<{ res_s: number; points: number[][] }>('GET', which === 'inlet' ? `/history/inlet?res=${res}&hours=${hours}` : `/outlets/${which}/history?res=${res}&hours=${hours}`),
   events: (since = 0, outlet?: number) => call<LogEntry[]>('GET', `/events?since=${since}${outlet ? `&outlet=${outlet}` : ''}`),
   settings: () => call<Config>('GET', '/settings'),

@@ -28,6 +28,8 @@ p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8
 getrandom = "0.3"
 webpki-roots = "1"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# A system update's program, gzipped into the initrd: about 1.5 MB less RAM to start it (src/update.rs).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Static uClibc has no dlsym, so both getrandom versions get a custom backend there (src/rng.rs).
 [target.'cfg(target_env = "uclibc")'.dependencies]

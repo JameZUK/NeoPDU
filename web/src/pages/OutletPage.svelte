@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, ApiError, type LogEntry, type OutletConfig, type Startup } from '../lib/api';
+  import { api, ApiError, type LogEntry, type OutletConfig, type OutletStats, type Startup } from '../lib/api';
   import { live } from '../lib/live.svelte';
   import { session } from '../lib/session.svelte';
   import { ui } from '../lib/ui.svelte';
@@ -8,6 +8,8 @@
   import { nav } from '../lib/router.svelte';
   import Chart from '../components/Chart.svelte';
   import CriticalMark from '../components/CriticalMark.svelte';
+  import RangeStats from '../components/RangeStats.svelte';
+  import TrendCard from '../components/TrendCard.svelte';
 
   let { n }: { n: number } = $props();
   let o = $derived(live.outlets.find((x) => x.n === n));
@@ -30,9 +32,13 @@
   let range = $state(1);
   let field = $state<'power' | 'current'>('power');
   let hist = $state<number[][]>([]);
+  let stats = $state<OutletStats | null>(null);
   $effect(() => {
     const r = ranges[range];
-    const load = () => api.history(n, r.res, r.hours).then((h) => (hist = h.points)).catch(() => {});
+    const load = () => {
+      api.history(n, r.res, r.hours).then((h) => (hist = h.points)).catch(() => {});
+      api.outletStats(n, r.hours).then((s) => (stats = s)).catch(() => {});
+    };
     load();
     // 15-minute ranges only change every 15 minutes.
     const t = setInterval(load, r.res === '15m' ? 900_000 : 60_000);
@@ -123,7 +129,9 @@
         </div>
       </div>
       <Chart points={hist} {field} />
+      {#if stats}<RangeStats r={stats.range} price={stats.price} />{/if}
     </div>
+    {#if stats}<TrendCard s={stats} timezone={stats.timezone} price={stats.price} which={n} />{/if}
 
     {#if session.admin && cfg}
       <form class="card" onsubmit={save}>
