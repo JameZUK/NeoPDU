@@ -1,7 +1,7 @@
 {
   "name": "pxd-ui",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Web UI for pxd, the daemon of NeoPDU, replacement Dominion PX firmware. Rendered in the browser; the PDU only serves files and JSON.",
   "type": "module",
   "scripts": {

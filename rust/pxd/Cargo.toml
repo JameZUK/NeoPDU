@@ -1,6 +1,6 @@
 [package]
 name = "pxd"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["JameZUK"]
 description = "The replacement firmware's daemon for the Dominion PX: relays, meters, REST API, MQTT, UI."
 edition.workspace = true

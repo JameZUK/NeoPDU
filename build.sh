@@ -81,8 +81,20 @@ step_buildroot() {
         cp "$B/out/neopdu_defconfig" "$B/out/.neopdu_defconfig.applied"
     fi
     # Buildroot 2021.11's older host packages don't build under a C23/C++20 default (GCC 15 and later).
-    HOST_CFLAGS="-O2 -std=gnu17" HOST_CXXFLAGS="-O2 -std=gnu++14" CFLAGS_FOR_BUILD="-O2 -std=gnu11" \
-        make -C "$B/buildroot-$BR_VER" O="$B/out" toolchain busybox dropbear host-dtc
+    brmake() {
+        HOST_CFLAGS="-O2 -std=gnu17" HOST_CXXFLAGS="-O2 -std=gnu++14" CFLAGS_FOR_BUILD="-O2 -std=gnu11" \
+            make -C "$B/buildroot-$BR_VER" O="$B/out" "$@"
+    }
+    # Buildroot applies package patches (hw/buildroot/patches) only when it unpacks a package. When ours change, a
+    # tree built before rebuilds uClibc-ng, and BusyBox and Dropbear, which link it statically (the Rust binaries
+    # are relinked by the pxd step).
+    ph=$(cat "$repo"/hw/buildroot/patches/*/*.patch "$repo"/hw/buildroot/tree-patches/*.patch 2>/dev/null | sha256sum | cut -c1-16)
+    if [ "$(cat "$B/out/.neopdu_patches" 2>/dev/null)" != "$ph" ] && ls -d "$B"/out/build/uclibc-* >/dev/null 2>&1; then
+        echo "our Buildroot patches changed: rebuilding uClibc-ng, BusyBox and Dropbear"
+        brmake uclibc-dirclean busybox-dirclean dropbear-dirclean
+    fi
+    brmake toolchain busybox dropbear host-dtc
+    echo "$ph" > "$B/out/.neopdu_patches"
 }
 
 step_mtd() {
@@ -139,6 +151,16 @@ step_rust() {
 
 step_pxd() {
     say "pxd, px-kexec and px-watchdog for the PDU"
+    # Cargo doesn't track the C library it links statically: a binary older than uClibc-ng's libc.a is relinked.
+    libc=$B/out/host/arm-buildroot-linux-uclibcgnueabi/sysroot/usr/lib/libc.a
+    for p in pxd px-kexec px-watchdog; do
+        bin=rust/target/armv4-unknown-linux-uclibceabi/pdu/$p
+        if [ -f "$bin" ] && [ "$libc" -nt "$bin" ]; then
+            echo "$p: older than libc.a, relinking"
+            (cd rust && "$HOME/.cargo/bin/cargo" +"${PX_RUST_TOOLCHAIN:-px-armv4}" clean -q -p "$p" --profile pdu -Z json-target-spec \
+                --target targets/armv4-unknown-linux-uclibceabi.json)
+        fi
+    done
     (cd rust && ./xbuild.sh eabi -p pxd -p px-kexec -p px-watchdog)
 }
 
