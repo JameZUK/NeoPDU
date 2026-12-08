@@ -67,6 +67,13 @@ step_buildroot() {
     say "Buildroot $BR_VER: the C cross-toolchain, BusyBox, Dropbear, dtc"
     fetch "https://buildroot.org/downloads/buildroot-$BR_VER.tar.gz" "$BR_SHA256" "$B/buildroot-$BR_VER.tar.gz"
     [ -f "$B/buildroot-$BR_VER/Makefile" ] || tar -xzf "$B/buildroot-$BR_VER.tar.gz" -C "$B"
+    # Our changes to Buildroot itself (hw/buildroot/tree-patches: newer package versions), applied once.
+    for p in "$repo"/hw/buildroot/tree-patches/*.patch; do
+        [ -e "$p" ] || continue
+        (cd "$B/buildroot-$BR_VER" && patch -p1 -R --dry-run -s -f < "$p" >/dev/null 2>&1) && continue
+        (cd "$B/buildroot-$BR_VER" && patch -p1 -s -f < "$p") || die "$(basename "$p") doesn't apply to Buildroot $BR_VER"
+        echo "applied to Buildroot: $(basename "$p")"
+    done
     mkdir -p "$B/out"
     sed "s#@REPO@#$repo#g" hw/buildroot/defconfig > "$B/out/neopdu_defconfig"
     if ! cmp -s "$B/out/neopdu_defconfig" "$B/out/.neopdu_defconfig.applied"; then

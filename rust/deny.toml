@@ -13,13 +13,15 @@ ignore = [
     # (passkeys, public keys) unless someone installs an RSA TLS certificate; the UI warns against
     # that, and pxd's own certificates are ECDSA.
     { id = "RUSTSEC-2023-0071", reason = "RSA private keys only if an RSA certificate is installed" },
-    # rustls-webpki 0.102 (via rustls-rustcrypto): certificate-path and CRL checks. pxd verifies no
-    # certificates (no client auth, no outgoing TLS); rustls itself uses 0.103 (fixed).
-    { id = "RUSTSEC-2026-0049", reason = "pxd verifies no certificate chains" },
-    { id = "RUSTSEC-2026-0098", reason = "pxd verifies no certificate chains" },
-    { id = "RUSTSEC-2026-0099", reason = "pxd verifies no certificate chains" },
-    { id = "RUSTSEC-2026-0104", reason = "pxd parses no CRLs" },
-    { id = "RUSTSEC-2026-0382", reason = "pxd verifies no certificate chains" },
+    # rustls-webpki 0.102 (via rustls-rustcrypto): certificate-path, name-constraint and CRL checks.
+    # rustls-rustcrypto takes only its algorithm IDs (webpki::alg_id), none of that code. pxd does verify
+    # chains, for its outgoing TLS (MQTT, email: outbound.rs), but through rustls's verifier on 0.103,
+    # which has the fixes. It has no client certificates and parses no CRLs.
+    { id = "RUSTSEC-2026-0049", reason = "only alg_id used from 0.102; pxd verifies through 0.103" },
+    { id = "RUSTSEC-2026-0098", reason = "only alg_id used from 0.102; pxd verifies through 0.103" },
+    { id = "RUSTSEC-2026-0099", reason = "only alg_id used from 0.102; pxd verifies through 0.103" },
+    { id = "RUSTSEC-2026-0104", reason = "only alg_id used from 0.102; pxd parses no CRLs" },
+    { id = "RUSTSEC-2026-0382", reason = "only alg_id used from 0.102; pxd verifies through 0.103" },
     # paste: unmaintained (a macro crate, build time only, via rustls-rustcrypto).
     { id = "RUSTSEC-2024-0436", reason = "build-time macro crate" },
 ]
